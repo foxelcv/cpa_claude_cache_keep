@@ -83,7 +83,7 @@ func TestHandleStatusStopRedirects(t *testing.T) {
 	persistSettings = true
 	mu.Unlock()
 
-	raw, err := json.Marshal(pluginapi.ManagementRequest{
+	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
 		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
 		Query: url.Values{"stop": {"92"}},
 	})
@@ -120,7 +120,7 @@ func TestHandleStatusGuardRedirects(t *testing.T) {
 	persistSettings = true
 	mu.Unlock()
 
-	raw, err := json.Marshal(pluginapi.ManagementRequest{
+	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
 		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
 		Query: url.Values{"guard": {"0"}},
 	})

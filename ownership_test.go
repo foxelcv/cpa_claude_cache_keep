@@ -119,6 +119,7 @@ func TestInterceptAfterBlocksOnlyBlockModeOverLine(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 	recordUsage(usageFor("auth-a", "1", "0.97"))
 	recordUsage(usageFor("auth-b", "2", "0.20"))
+	withRouting()
 	body := claudeBody("停线测试", "sys")
 
 	out := interceptResult(t, mustAfter(t, "auth-a", "1", body))
@@ -307,7 +308,7 @@ func TestPingOnceSkipsAccountWithAutoOff(t *testing.T) {
 
 func managementCall(t *testing.T, q url.Values) pluginapi.ManagementResponse {
 	t.Helper()
-	raw, _ := json.Marshal(pluginapi.ManagementRequest{Path: "/status", Query: q})
+	raw, _ := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(), Path: "/status", Query: q})
 	resp, err := handleStatusRequest(raw)
 	if err != nil {
 		t.Fatal(err)

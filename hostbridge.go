@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/tidwall/gjson"
 )
 
 // Methods newer than the v7 SDK the plugin builds against. The ABI is JSON,
@@ -40,25 +44,45 @@ type hostModelExecResponse struct {
 	Body       []byte `json:"body"`
 }
 
+// keepaliveUsage is the Claude usage block of one keepalive reply.
+type keepaliveUsage struct {
+	Detail pluginapi.UsageDetail
+	OK     bool
+}
+
 // executeKeepalive sends one keepalive through host.model.execute. Upstream
-// errors come back as the host's error text, unchanged.
-func executeKeepalive(req hostModelExecRequest) error {
+// errors come back as the host's error text, unchanged. On success it also
+// returns the reply's own usage, so the result is tied to this ping only.
+func executeKeepalive(req hostModelExecRequest) (keepaliveUsage, error) {
 	raw, err := hostCall(methodHostModelExecute, req)
 	if err != nil {
-		return err
+		return keepaliveUsage{}, err
 	}
 	var resp hostModelExecResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return fmt.Errorf("decode %s: %w", methodHostModelExecute, err)
+		return keepaliveUsage{}, fmt.Errorf("decode %s: %w", methodHostModelExecute, err)
 	}
 	if resp.StatusCode == 0 || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-		return nil
+		return parseKeepaliveUsage(resp.Body), nil
 	}
 	msg := strings.TrimSpace(string(resp.Body))
 	if msg == "" {
 		msg = http.StatusText(resp.StatusCode)
 	}
-	return fmt.Errorf("%d %s", resp.StatusCode, msg)
+	return keepaliveUsage{}, fmt.Errorf("%d %s", resp.StatusCode, msg)
+}
+
+func parseKeepaliveUsage(body []byte) keepaliveUsage {
+	u := gjson.GetBytes(body, "usage")
+	if !u.IsObject() {
+		return keepaliveUsage{}
+	}
+	return keepaliveUsage{OK: true, Detail: pluginapi.UsageDetail{
+		InputTokens:         u.Get("input_tokens").Int() + u.Get("cache_read_input_tokens").Int() + u.Get("cache_creation_input_tokens").Int(),
+		OutputTokens:        u.Get("output_tokens").Int(),
+		CacheReadTokens:     u.Get("cache_read_input_tokens").Int(),
+		CacheCreationTokens: u.Get("cache_creation_input_tokens").Int(),
+	}}
 }
 
 // selectedAuthFromMetadata reads the credential CPA picked for this attempt.
@@ -280,7 +304,13 @@ func desiredRoutingPolicyLocked(l *accountLedger, now time.Time) routingPolicy {
 // syncRoutingPolicies pushes only changes. It is a no-op until the host has
 // been probed and supports routing policies; a failed push is retried on
 // the next sync.
+// policySyncMu serializes whole sync runs (compute, push, record) so an
+// older policy can never reach CPA after a newer one. Order: policySyncMu, then mu.
+var policySyncMu sync.Mutex
+
 func syncRoutingPolicies(now time.Time) int {
+	policySyncMu.Lock()
+	defer policySyncMu.Unlock()
 	type job struct {
 		key, id, idx string
 		p            routingPolicy

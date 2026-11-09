@@ -265,10 +265,12 @@ func TestPingSessionRejectsNonOK(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	installFakeHost(t, &fakeHost{execStatus: http.StatusUnauthorized})
-	err := pingSession(session{
-		AuthID: "auth-a",
-		Body:   []byte(`{"model":"claude-opus-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`),
-	}, 1)
+	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, claudeBody("hi", "sys"), "auth-a", "1")
+	var snap session
+	for _, item := range listSessions() {
+		snap, _ = cloneSessionByID(item.ID)
+	}
+	err := pingSession(snap, 1)
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err=%v", err)
 	}

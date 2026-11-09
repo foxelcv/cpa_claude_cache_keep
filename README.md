@@ -6,7 +6,7 @@ A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) plugin that rememb
 
 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 插件：记住走 CPA 的 Claude 对话，每隔 50 分钟把已勾选会话原样重发，并把 `max_tokens` 卡成 1，用来刷新 Anthropic prompt cache 的 1 小时 TTL。
 
-Current version **0.8.12**. / 当前版本 **0.8.12**。
+Current version **0.9.0**. / 当前版本 **0.9.0**。 See / 见 [CHANGELOG.md](CHANGELOG.md).
 
 [![LINUX DO](https://img.shields.io/badge/LINUX%20DO-community-ff6b35)](https://linux.do)
 
@@ -18,21 +18,27 @@ This project acknowledges the [LINUX DO](https://linux.do) community. / 本项�
 
 Claude upstream only. Codex / GPT / Gemini / Grok are skipped. Requests without `max_tokens` (usually `/v1/messages/count_tokens`) are not added to the keepalive list.
 
-Keepalive replay is `POST /v1/messages` on CPA itself (the same gin path Claude Code uses), not `host.model.execute`. Cloak, `cache_control`, beta headers, and the Claude executor then match a real chat, so the prompt cache can hit.
+Since 0.9.0 keepalive goes through `host.model.execute` with the session's own credential pinned (`auth_id`), so a ping always lands on the account that holds the cache. There is no HTTP fallback; if the host refuses, the error is shown as-is. `messages_url` is still parsed but ignored.
+
+Multi-account: every Claude credential in CPA gets its own card with its own 5h/7d quota, stop line, guard mode and auto-keepalive switch. Account defaults apply to every card that has no override.
 
 A successful keepalive is a real Messages completion that **reads** the cached prefix. That cache read refreshes the TTL. `max_tokens=1` is the cheap way to force a completion without a long reply. `count_tokens` does not refresh the cache. Official `max_tokens: 0` prefill exists, but it is rejected when thinking is on, so this plugin keeps `max_tokens=1`.
 
 ### What it does
 
-- Remembers up to 8 chats. With `X-Claude-Code-Session-Id`, `/compact` stays the same row. Without that header it keys on model + first user message + system; compact may show up as a new row and is not merged into another chat
-- New chats default to keepalive off. Check a session on the status page to keep it. From the last real chat request, each checked session is POSTed back to local `/v1/messages` every 50 minutes (`max_tokens=1`, `stream=false`). Thinking / effort are left as-is so the cache key does not change
+- Remembers up to `max_sessions` chats (default 8) across all accounts, grouped under the account CPA actually picked. With `X-Claude-Code-Session-Id`, `/compact` stays the same row. Without that header it keys on model + first user message + system; compact may show up as a new row and is not merged into another chat
+- The Claude Code session title (the `claude-haiku` naming reply) is read from the response stream and shown as the row name; a custom name still wins
+- New chats default to keepalive off, and on a fresh install each account's auto-keepalive is off too; settings migrated from 0.8.x keep it on. Check a session on the status page to keep it. From the last real chat request, each checked session is POSTed back to local `/v1/messages` every 50 minutes (`max_tokens=1`, `stream=false`). Thinking / effort are left as-is so the cache key does not change
 - Status page: toggle, rename, forget, **Ping now** (replays that session immediately, even if the timer is still running), the 5-hour stop percent, and 5h / 7d utilization from upstream headers
 - Claude Code Task / Agent subagents are not kept alive (`X-Claude-Code-Agent-Id`, `cc_is_subagent=true` in system)
+- Guard modes per account: `block` (default) keeps chats already on the account there and blocks them until the reset, while CPA sends new sessions to another account; `migrate` also moves bound sessions to another account (the cache is lost); `off` never steers. Steering needs a CPA with `host.routing.set_session_policy`; without it only the local block works
 - After a 5-hour stop, **chat stays blocked** until utilization **actually** reaches the stop line (default 95%). A cache-miss rewrite is not used to predict the next turn. `/compact` still goes through. Status page can turn this local block off. If chat and keepalive are both paused and no Reset time is known, one probe chat is allowed so the window cannot deadlock
 
 Unchecked sessions still update their snapshot on new messages. Checked sessions are not evicted for idle. Unchecked ones older than `idle_evict_minutes` (default 180) are dropped; over the cap, unchecked chats are replaced first, then the least-recent.
 
-Restarting CPA clears in-memory sessions and the 5-hour usage window. The stop percent from the status page is written to `claude-cache-keepalive.settings.json` and survives restart.
+Restarting CPA clears in-memory sessions and the 5-hour usage window; accounts reseed from CPA's saved quota snapshot. Status-page settings (defaults and per-account overrides) are written to `claude-cache-keepalive.settings.json` (v2) and survive restart. A 0.8.x v1 file is migrated once and kept as `.v1.bak`.
+
+Requires a CPA host at plugin schema 5 or newer; account steering also needs `host.routing.set_session_policy`.
 
 ### Build
 
@@ -78,7 +84,6 @@ plugins:
       stop_percent: 95
       five_hour_budget: 0
       guard_chat: true
-      messages_url: http://127.0.0.1:8317/v1/messages
 ```
 
 `plugins.enabled` must be `true`. Restart CPA, or hot-reload via the management API. `X-CPA-SUPPORT-PLUGIN: 1` on the management response means the binary has plugin support.
@@ -140,7 +145,8 @@ Cache misses are usually a **prefix change**, not a missing 1-token output: `cur
 | `reserve_percent` | 5 | Slice left after the stop line. Overridden if `stop_percent` is set |
 | `five_hour_budget` | 0 | Weighted fallback with no 5h headers; `0` trusts headers only |
 | `guard_chat` | true | Intercept new Claude chats after the stop line |
-| `messages_url` | `http://127.0.0.1:8317/v1/messages` | Keepalive replay URL. Change if CPA is not on 8317 |
+| `guard_chat` → status page | | The status page sets a guard mode per account (`block` / `migrate` / `off`); `guard_chat: false` maps to `off` |
+| `messages_url` | | Deprecated since 0.9.0, ignored |
 
 ### How to tell it works
 
@@ -157,21 +163,27 @@ If upstream TTL is still 5 minutes, a 50-minute ping is too late. Set `promptCac
 
 只处理 Claude 上游。Codex / GPT / Gemini / Grok 会跳过。没有 `max_tokens` 的请求（常见是 `/v1/messages/count_tokens`）也不会进保活名单。
 
-保活重放走 CPA 自己的 `POST /v1/messages`（gin 入口，和 Claude Code 同一条），不再用 `host.model.execute`。这样 cloak、`cache_control`、beta 头和 Claude executor 的处理跟对话一致，prompt cache 才能对上。
+0.9.0 起保活走 `host.model.execute`，并钉死这一路自己的凭证（`auth_id`），保证打到存着缓存的那个号上。没有 HTTP 兜底；宿主拒绝时原样显示报错。`messages_url` 仍可解析但不再使用。
+
+多账号：CPA 里每个 Claude 凭证各一张卡，各自的 5h/7d 额度、停线、拦截方式和自动保活开关。「默认设置」作用于没有单独设置的账号。
 
 保活必须是一发真正的 Messages **补全**，用 **cache read** 刷新 TTL，不是 `count_tokens`。`max_tokens=1` 是最便宜的补全；官方还有 `max_tokens: 0` 只做 prefill，但和 thinking 开着不兼容，所以插件继续用 1。
 
 ### 做什么
 
-- 最多记住 8 路。有 `X-Claude-Code-Session-Id` 时按这个 ID 认对话，`/compact` 后仍是同一路。没有这个头时只用「模型 + 第一条用户消息 + system」，compact 可能显示成新的一行，不会猜着并进别的对话
-- 新对话默认不保活，状态页勾上才会续；从最后一次对话请求起算，每 50 分钟把上次请求 POST 回本机 `/v1/messages` 一次（`max_tokens=1`，`stream=false`）。thinking / effort 原样带着，避免把缓存键改掉
+- 所有账号合计最多记住 `max_sessions` 路（默认 8），按 CPA 实际选中的账号分组。有 `X-Claude-Code-Session-Id` 时按这个 ID 认对话，`/compact` 后仍是同一路。没有这个头时只用「模型 + 第一条用户消息 + system」，compact 可能显示成新的一行，不会猜着并进别的对话
+- 从响应流里读出 Claude Code 自己起的会话标题（`claude-haiku` 命名请求的回复）当行名；手动改名仍然优先
+- 全新安装时每个账号的自动保活默认关，从 0.8.x 迁移来的设置保持开。新对话默认不保活，状态页勾上才会续；从最后一次对话请求起算，每 50 分钟把上次请求 POST 回本机 `/v1/messages` 一次（`max_tokens=1`，`stream=false`）。thinking / effort 原样带着，避免把缓存键改掉
 - 状态页可勾选、取消、改名、忘记某一路，也可点「立刻保活」马上重放这一路；还可改 5 小时额度的停线；顶栏显示 5 小时和 7 天已用
 - Claude Code 的 Task / Agent 子代理不进保活名单（带 `X-Claude-Code-Agent-Id`，system 里有 `cc_is_subagent=true`）
+- 每个账号可选拦截方式：`block`（默认）此号上已有的对话留在原号、拦到刷新，新会话由 CPA 改走其他号；`migrate` 连已绑定的会话也挪到其他号（缓存会丢）；`off` 不干预。改走其他号需要 CPA 带 `host.routing.set_session_policy`，没有时只剩本地拦截
 - 5 小时用量**真到**停线（默认 95%）后才拦对话，不用 cache miss 去估下一发。`/compact` 仍放行。状态页可关掉这道本地拦截。对话和保活都停、又还没读到刷新时间时，会放行一发探测，避免卡死
 
 取消勾选后仍会跟着新消息更新快照。已勾选的不会因为空闲被踢掉。未勾选的超过 `idle_evict_minutes`（默认 180）会被丢掉；超过上限时优先顶掉未勾选的，再才动最久没说话的。
 
-重启 CPA 会清空内存里的会话名单和 5 小时用量窗口。状态页改过的停线会写到 `claude-cache-keepalive.settings.json`，重启后仍在。
+重启 CPA 会清空内存里的会话名单和 5 小时用量窗口；账号额度会从 CPA 保存的额度快照重新读入。状态页的默认设置和各账号设置写在 `claude-cache-keepalive.settings.json`（v2），重启后仍在；0.8.x 的 v1 文件会迁移一次并另存为 `.v1.bak`。
+
+需要插件 schema 5 及以上的 CPA；按账号改道还需要 `host.routing.set_session_policy`。
 
 ### 编译
 
@@ -217,7 +229,6 @@ plugins:
       stop_percent: 95
       five_hour_budget: 0
       guard_chat: true
-      messages_url: http://127.0.0.1:8317/v1/messages
 ```
 
 `plugins.enabled` 必须是 `true`。改完重启 CPA，或走管理 API 热加载。管理接口响应头有 `X-CPA-SUPPORT-PLUGIN: 1` 说明二进制带插件。
@@ -279,7 +290,8 @@ plugins:
 | `reserve_percent` | 5 | 停线后面留下的百分比。设了 `stop_percent` 时会被覆盖 |
 | `five_hour_budget` | 0 | 没有上游 5h 用量头时的加权后备；`0` 表示只信用量头 |
 | `guard_chat` | true | 到达停线后拦截 CPA 上的新 Claude 对话 |
-| `messages_url` | `http://127.0.0.1:8317/v1/messages` | 保活重放地址。CPA 不在 8317 时改这里 |
+| `guard_chat` → 状态页 | | 状态页按账号选拦截方式（`block` / `migrate` / `off`）；`guard_chat: false` 对应 `off` |
+| `messages_url` | | 0.9.0 起弃用，忽略 |
 
 ### 怎么确认有效
 

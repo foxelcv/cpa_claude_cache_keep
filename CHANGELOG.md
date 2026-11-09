@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.9.0 (2026-11-09)
+
+Multi-account release. Needs a CPA host at plugin schema 5 or newer; account steering also needs `host.routing.set_session_policy` (CLIProxyAPI a5eb0948 or later on the 7iook fork).
+
+- Per-account quota ledgers: every Claude credential gets its own 5h/7d utilization, stop line, guard mode and auto-keepalive switch. Usage CPA reports without an account goes to an "unowned" card.
+- Sessions are owned by the credential CPA actually selected (`selected_auth_id` / index metadata), not guessed.
+- Guard modes per account: `block` (default), `migrate`, `off`. At the stop line CPA sends new sessions to another account; `block` keeps chats already on the account there and returns 429 until the reset; `migrate` also rebinds them. `/compact` is never blocked.
+- Keepalive goes through `host.model.execute` with the session's `auth_id` pinned. The HTTP replay path and `messages_url` are gone (the key still parses). Upstream errors are shown unchanged.
+- Settings file v2 with defaults and per-account overrides. A v1 file migrates once (auto-keepalive stays on) and is kept as `.v1.bak`. Fresh installs start with auto-keepalive off.
+- New status page: account cards (at-line first, exhausted collapsed), bulk on/off with undo, per-account and default settings, ping hit/miss counts, theme follows the CPA panel. All writes are POST.
+- Claude Code session titles are read from the naming reply on the response stream and shown as the row name. The naming request no longer replaces the session snapshot.
+- Reads only `setup_token_quota` from auth JSON; nothing else is kept or logged.
+
+## 0.8.12
+
+- Show 7-day quota on the status page and acknowledge LINUX DO.

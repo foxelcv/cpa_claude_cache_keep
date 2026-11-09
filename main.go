@@ -70,7 +70,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.8.12"
+	pluginVersion = "0.9.0"
 )
 
 type envelope struct {
@@ -85,7 +85,8 @@ type envelopeError struct {
 }
 
 type lifecycleRequest struct {
-	ConfigYAML []byte `json:"config_yaml"`
+	ConfigYAML    []byte `json:"config_yaml"`
+	SchemaVersion uint32 `json:"schema_version"`
 }
 
 type registration struct {
@@ -192,11 +193,13 @@ func cliproxyPluginShutdown() {
 func handleMethod(method string, request []byte) ([]byte, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister:
+		applyHostSchema(request)
 		applyConfig(request)
 		startLoop()
 		go refreshAndSync()
 		return okEnvelope(pluginRegistration())
 	case pluginabi.MethodPluginReconfigure:
+		applyHostSchema(request)
 		applyConfig(request)
 		startLoop()
 		go refreshAndSync()
@@ -232,12 +235,43 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 
 // pluginSchemaVersion is 5 so the host stops resending up to 1 MiB of
 // stream history with every chunk; the title reader needs only the current
-// chunk. Hosts older than schema 5 cannot load this plugin.
-const pluginSchemaVersion uint32 = 5
+// chunk. A host that reports an older schema gets that schema back and no
+// stream interceptor (titles then come only from non-stream replies), so it
+// can still load the plugin.
+const (
+	pluginSchemaVersion uint32 = 5
+	// legacySchemaVersion is what 0.8.x registered with; used when the host
+	// does not say which schema it speaks.
+	legacySchemaVersion uint32 = 4
+)
+
+var registeredSchema = pluginSchemaVersion // guarded by mu
+
+func negotiateSchema(host uint32) uint32 {
+	switch {
+	case host == 0:
+		return legacySchemaVersion
+	case host < pluginSchemaVersion:
+		return host
+	default:
+		return pluginSchemaVersion
+	}
+}
+
+func applyHostSchema(request []byte) {
+	var req lifecycleRequest
+	_ = json.Unmarshal(request, &req)
+	mu.Lock()
+	registeredSchema = negotiateSchema(req.SchemaVersion)
+	mu.Unlock()
+}
 
 func pluginRegistration() registration {
+	mu.Lock()
+	schema := registeredSchema
+	mu.Unlock()
 	return registration{
-		SchemaVersion: pluginSchemaVersion,
+		SchemaVersion: schema,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginID,
 			Version:          pluginVersion,
@@ -252,14 +286,14 @@ func pluginRegistration() registration {
 				{Name: "stop_percent", Type: pluginapi.ConfigFieldTypeInteger, Description: "Stop CPA chat at this 5-hour utilization percent. Default 95. Status page can change it; 60-99."},
 				{Name: "reserve_percent", Type: pluginapi.ConfigFieldTypeInteger, Description: "How much of the 5-hour window to leave after stop_percent. Default 5. Ignored if stop_percent is set."},
 				{Name: "five_hour_budget", Type: pluginapi.ConfigFieldTypeInteger, Description: "Fallback weighted budget if upstream 5h headers are missing. 0 uses Anthropic utilization headers."},
-				{Name: "guard_chat", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Block new Claude chat through CPA once 5h utilization actually reaches stop_percent. Default true. Status page can toggle it."},
-				{Name: "messages_url", Type: pluginapi.ConfigFieldTypeString, Description: "CPA /v1/messages URL used for keepalive replay. Default http://127.0.0.1:8317/v1/messages."},
+				{Name: "guard_chat", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Default guard on/off (block when true, off when false). The status page sets block/migrate/off per account. Default true."},
+				{Name: "messages_url", Type: pluginapi.ConfigFieldTypeString, Description: "Deprecated since 0.9.0 and ignored; keepalive goes through host.model.execute pinned to the session's credential."},
 			},
 		},
 		Capabilities: registrationCapabilities{
 			RequestInterceptor:     true,
 			ResponseInterceptor:    true,
-			StreamChunkInterceptor: true,
+			StreamChunkInterceptor: schema >= pluginSchemaVersion,
 			ManagementAPI:          true,
 			UsagePlugin:            true,
 		},
@@ -315,13 +349,32 @@ func handleInterceptAfter(raw []byte) ([]byte, error) {
 			}
 			mu.Unlock()
 		}
-		if resolvedAccountSettingsFor(key).GuardMode == guardModeBlock &&
+		if blockAppliesTo(key, time.Now()) &&
 			shouldBlockChatForAccount(time.Now(), key, req.Model, req.Headers, req.Body) {
 			return okEnvelope(chatGuardResponseFor(key))
 		}
 	}
 	upsertSessionOwned(req.Model, req.SourceFormat, req.ToFormat, req.Headers, req.Body, authID, authIndex)
 	return okEnvelope(pluginapi.RequestInterceptResponse{})
+}
+
+// blockAppliesTo reports whether the block guard may stop a request on this
+// account (decision card 5.8). Without CPA session routing, new sessions
+// cannot be sent elsewhere, so a post-selection 429 would refuse requests a
+// healthy account could serve: the guard stays off and the page says why.
+// An exhausted account is handled by rebinding; a request that still lands
+// there goes upstream so its own error comes back unchanged.
+func blockAppliesTo(key string, now time.Time) bool {
+	if resolvedAccountSettingsFor(key).GuardMode != guardModeBlock {
+		return false
+	}
+	mu.Lock()
+	routing := hostCaps.RoutingPolicy
+	mu.Unlock()
+	if !routing {
+		return false
+	}
+	return accountStatus(key, now) != accountStatusExhausted
 }
 
 // handleInterceptBefore never blocks: before credential selection the
@@ -356,6 +409,16 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 	var req pluginapi.ManagementRequest
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &req)
+	}
+	if queryHasWrite(req.Query) && !pageActionAllowed(req.Headers) {
+		return okEnvelope(map[string]any{
+			"StatusCode": http.StatusForbidden,
+			"Headers": http.Header{
+				"Content-Type":  []string{"text/plain; charset=utf-8"},
+				"Cache-Control": []string{"no-store"},
+			},
+			"Body": []byte("forbidden: page actions must come from the status page"),
+		})
 	}
 	redirect := false
 	if id := sanitizeSessionID(queryGet(req.Query, "toggle")); id != "" {
@@ -422,6 +485,35 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		},
 		"Body": []byte(renderStatusHTML()),
 	})
+}
+
+// pageActionHeader marks a write sent by the status page's own script. CPA
+// serves plugin resources as unauthenticated GET only, so writes cannot be
+// POST; a custom header still stops plain links, image tags and cross-site
+// forms, and Sec-Fetch-Site rejects cross-site browser requests outright.
+const pageActionHeader = "X-Cck-Action"
+
+var writeQueryKeys = []string{"toggle", "forget", "rename", "ping", "stop", "guard", "bulk", "account", "def_stop", "def_guard", "def_auto"}
+
+func queryHasWrite(query map[string][]string) bool {
+	for _, k := range writeQueryKeys {
+		if _, ok := query[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func pageActionAllowed(headers http.Header) bool {
+	if strings.TrimSpace(headers.Get(pageActionHeader)) != "1" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(headers.Get("Sec-Fetch-Site"))) {
+	case "", "same-origin", "none":
+		return true
+	default:
+		return false
+	}
 }
 
 // knownAccountKey accepts only accounts the plugin has already seen, so a
@@ -624,20 +716,36 @@ func pingSession(snap session, maxTokens int) error {
 	if exit == "" {
 		exit = "claude"
 	}
+	// Claim the ping and confirm, in the same critical section, that the
+	// session still belongs to the account in this snapshot. A session that
+	// moved to another account since the snapshot is not replayed on the old
+	// one, and one session never has two pings in flight.
+	slot := keepaliveSlot(accountKey(snap.AuthID, snap.AuthIndex), snap.Model)
 	mu.Lock()
-	keepaliveActive++
-	currentPingID = snap.ID
+	cur := sessions[snap.ID]
+	switch {
+	case cur == nil:
+		mu.Unlock()
+		return fmt.Errorf("没有这个会话")
+	case cur.AuthID != snap.AuthID:
+		mu.Unlock()
+		return fmt.Errorf("会话已换到别的账号，这次保活取消")
+	case pingInFlight[snap.ID]:
+		mu.Unlock()
+		return fmt.Errorf("这个会话正在保活")
+	}
+	pingInFlight[snap.ID] = true
+	keepaliveInFlight[slot]++
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
-		keepaliveActive--
-		if keepaliveActive < 0 {
-			keepaliveActive = 0
+		delete(pingInFlight, snap.ID)
+		if keepaliveInFlight[slot]--; keepaliveInFlight[slot] <= 0 {
+			delete(keepaliveInFlight, slot)
 		}
-		currentPingID = ""
 		mu.Unlock()
 	}()
-	return executeKeepalive(hostModelExecRequest{
+	usage, err := executeKeepalive(hostModelExecRequest{
 		EntryProtocol: entry,
 		ExitProtocol:  exit,
 		Model:         snap.Model,
@@ -646,6 +754,16 @@ func pingSession(snap session, maxTokens int) error {
 		AuthID:        snap.AuthID,
 		Path:          "/v1/messages",
 	})
+	if err == nil && usage.OK {
+		mu.Lock()
+		if item := sessions[snap.ID]; item != nil && item.AuthID == snap.AuthID {
+			item.LastPingUnits = weightedUnits(snap.Model, usage.Detail)
+			read, write := cacheTokensFromDetail(usage.Detail)
+			applyKeepaliveCacheResult(item, read, write)
+		}
+		mu.Unlock()
+	}
+	return err
 }
 
 func pingSessionNow(id string) error {

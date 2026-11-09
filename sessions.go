@@ -364,8 +364,8 @@ func resetSessionsForTest() {
 	hostCaps = hostCapabilities{}
 	lastPushedPolicy = map[string]routingPolicy{}
 	hostCall = callHost
-	keepaliveActive = 0
-	currentPingID = ""
+	keepaliveInFlight = map[string]int{}
+	pingInFlight = map[string]bool{}
 	settingsState = persistedSettingsV2{}
 	subagentSkipped = 0
 	lastSubagentAt = time.Time{}

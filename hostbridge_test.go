@@ -20,6 +20,7 @@ type fakeHost struct {
 	execCalls   []hostModelExecRequest
 	execErr     error
 	execStatus  int
+	execBody    string
 }
 
 func (f *fakeHost) call(method string, payload any) (json.RawMessage, error) {
@@ -42,7 +43,11 @@ func (f *fakeHost) call(method string, payload any) (json.RawMessage, error) {
 		if status == 0 {
 			status = 200
 		}
-		return json.Marshal(map[string]any{"status_code": status, "body": []byte(`{"type":"message"}`)})
+		body := f.execBody
+		if body == "" {
+			body = `{"type":"message"}`
+		}
+		return json.Marshal(map[string]any{"status_code": status, "body": []byte(body)})
 	case methodHostAuthList:
 		return json.Marshal(map[string]any{"files": f.files})
 	case methodHostAuthGet:

@@ -83,9 +83,11 @@ type budgetSnapshot struct {
 }
 
 var (
-	keepaliveActive int
-	currentPingID   string
-	quotaSampleSeq  uint64
+	// keepaliveInFlight counts keepalives running per account+model;
+	// pingInFlight holds session ids with a ping running.
+	keepaliveInFlight = map[string]int{}
+	pingInFlight      = map[string]bool{}
+	quotaSampleSeq    uint64
 )
 
 func isKeepaliveRequest(headers http.Header) bool {
@@ -360,7 +362,9 @@ func recordUsage(rec pluginapi.UsageRecord) {
 	if rec.Failed {
 		noteUsageFailureLocked(l, rec, time.Now())
 	}
-	keep := keepaliveActive > 0
+	// Only a keepalive in flight on this same account and model can own this
+	// record; a chat on another account is never mistaken for one.
+	keep := keepaliveInFlight[keepaliveSlot(l.Key, rec.Model)] > 0
 	sample.Keepalive = keep
 	appendQuotaSampleLocked(l, sample)
 	if sample.HeaderOK {
@@ -386,6 +390,7 @@ func recordUsage(rec pluginapi.UsageRecord) {
 		l.fiveHourUtilOK = true
 		l.quotaSource = quotaSourceHeader
 		l.quotaAt = now
+		l.snapshotUntil = time.Time{}
 		l.lastCalibUtil = sample.Util5h
 		l.lastCalibOK = true
 		if !sample.Reset5h.IsZero() {
@@ -421,13 +426,8 @@ func recordUsage(rec pluginapi.UsageRecord) {
 		return
 	}
 	if keep {
-		if currentPingID != "" {
-			if item := sessions[currentPingID]; item != nil {
-				item.LastPingUnits = units
-				read, write := cacheTokensFromDetail(rec.Detail)
-				applyKeepaliveCacheResult(item, read, write)
-			}
-		}
+		// The session's ping result comes from its own host.model.execute
+		// response (see pingSession), not from this shared stream.
 		return
 	}
 	l.limitHitUntil = time.Time{}
@@ -444,10 +444,19 @@ func recordUsage(rec pluginapi.UsageRecord) {
 	}
 }
 
+func keepaliveSlot(accountKey, model string) string {
+	return accountKey + "\n" + strings.ToLower(strings.TrimSpace(model))
+}
+
 func expireFiveHourLocked(l *accountLedger, now time.Time) {
-	if l.fiveHourReset.IsZero() || now.Before(l.fiveHourReset) {
+	if l.fiveHourReset.IsZero() {
+		if l.snapshotUntil.IsZero() || now.Before(l.snapshotUntil) {
+			return
+		}
+	} else if now.Before(l.fiveHourReset) {
 		return
 	}
+	l.snapshotUntil = time.Time{}
 	l.fiveHourUtil = 0
 	l.fiveHourUtilOK = false
 	l.fiveHourStatus = ""

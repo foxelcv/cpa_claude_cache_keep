@@ -336,7 +336,7 @@ func buildPageView(now time.Time) pageView {
 		view.Banners = append(view.Banners, bannerView{Class: "danger", Role: "alert", Text: text})
 	}
 	if caps.Probed && !caps.RoutingPolicy {
-		view.Banners = append(view.Banners, bannerView{Class: "warn", Role: "status", Text: "当前 CPA 版本不支持按账号软停：到线账号上的新会话会直接收到 429，不会自动换号。"})
+		view.Banners = append(view.Banners, bannerView{Class: "warn", Role: "status", Text: "当前 CPA 版本不支持按账号分流：到线账号既不会自动换号，也不会被插件拦截（拦截方式暂不生效）。请升级 CPA。"})
 	}
 	if view.ErrorCount > 0 {
 		view.Banners = append(view.Banners, bannerView{Class: "warn", Role: "status", Text: fmt.Sprintf("上一轮保活有 %d 路出错，见下方红字。", view.ErrorCount)})
@@ -1304,11 +1304,13 @@ const statusJS = `
       .then(function(){ inflight=null; var b=$('#cck-refresh'); if(b) b.classList.remove('busy'); });
     return inflight;
   }
+  /* Writes carry X-CCK-Action; the server refuses writes without it. Never
+     replay a write by navigation: a ping may already have been sent. */
+  function send(url){ return fetch(url,{credentials:'same-origin',cache:'no-store',redirect:'follow',headers:{'X-CCK-Action':'1'}}); }
   function act(params){
     var url=urlWith(params);
-    return fetch(url,{credentials:'same-origin',cache:'no-store',redirect:'follow'}).then(load).catch(function(err){
-      if(err && /^HTTP /.test(err.message)){ toast('操作失败：'+err.message,{warn:true}); return refresh(); }
-      location.assign(url);
+    return send(url).then(load).catch(function(err){
+      toast('操作失败：'+((err&&err.message)||'网络错误'),{warn:true}); return refresh();
     });
   }
   function toast(msg,opt){
@@ -1410,7 +1412,7 @@ const statusJS = `
       var label=sec.getAttribute('data-label');
       act({bulk:sec.getAttribute('data-key'),on:want}).then(function(){
         toast('已为 '+label+(want==='1'?' 开启 ':' 关闭 ')+changed.length+' 路保活',{undo:function(){
-          changed.reduce(function(p,k){ return p.then(function(){ return fetch(urlWith({toggle:k,on:prev[k]}),{credentials:'same-origin',cache:'no-store'}); }); },Promise.resolve())
+          changed.reduce(function(p,k){ return p.then(function(){ return send(urlWith({toggle:k,on:prev[k]})); }); },Promise.resolve())
             .then(refresh).then(function(){ toast('已撤销'); });
         }});
       }); break;

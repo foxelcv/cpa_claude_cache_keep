@@ -41,32 +41,43 @@ func TestCacheVerdict(t *testing.T) {
 	}
 }
 
+// pingWithReply runs one keepalive for a fresh owned session whose
+// host.model.execute reply carries the given usage block.
+func pingWithReply(t *testing.T, f *fakeHost, prompt, usage string) string {
+	t.Helper()
+	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, claudeBody(prompt, "sys"), "auth-a", "1")
+	var id string
+	mu.Lock()
+	for k, item := range sessions {
+		if item.AuthID == "auth-a" {
+			id = k
+		}
+	}
+	mu.Unlock()
+	return pingAgain(t, f, id, usage)
+}
+
+func pingAgain(t *testing.T, f *fakeHost, id, usage string) string {
+	t.Helper()
+	f.mu.Lock()
+	f.execBody = `{"type":"message","usage":` + usage + `}`
+	f.mu.Unlock()
+	snap, ok := cloneSessionByID(id)
+	if !ok {
+		t.Fatal("session missing")
+	}
+	if err := pingSession(snap, 1); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	return id
+}
+
 func TestKeepaliveCacheShowsOnStatus(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
-	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("保活缓存", "sys"))
-	mu.Lock()
-	var id string
-	for k := range sessions {
-		id = k
-	}
-	currentPingID = id
-	keepaliveActive = 1
-	mu.Unlock()
-	recordUsage(pluginapi.UsageRecord{
-		Provider: "claude",
-		Model:    "claude-opus-5",
-		Detail: pluginapi.UsageDetail{
-			InputTokens:         2,
-			CacheReadTokens:     298409,
-			CacheCreationTokens: 799,
-			OutputTokens:        1,
-		},
-		ResponseHeaders: http.Header{
-			"Anthropic-Ratelimit-Unified-5h-Status":      []string{"allowed"},
-			"Anthropic-Ratelimit-Unified-5h-Utilization": []string{"0.14"},
-		},
-	})
+	f := &fakeHost{}
+	installFakeHost(t, f)
+	pingWithReply(t, f, "保活缓存", `{"input_tokens":2,"cache_read_input_tokens":298409,"cache_creation_input_tokens":799,"output_tokens":1}`)
 	html := renderStatusHTML()
 	if !strings.Contains(html, "命中") {
 		t.Fatal("status should show cache hit")
@@ -76,27 +87,8 @@ func TestKeepaliveCacheShowsOnStatus(t *testing.T) {
 	}
 
 	resetSessionsForTest()
-	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("保活未命中", "sys"))
-	mu.Lock()
-	for k := range sessions {
-		id = k
-	}
-	currentPingID = id
-	keepaliveActive = 1
-	mu.Unlock()
-	recordUsage(pluginapi.UsageRecord{
-		Provider: "claude",
-		Model:    "claude-opus-5",
-		Detail: pluginapi.UsageDetail{
-			InputTokens:         2,
-			CacheCreationTokens: 302619,
-			OutputTokens:        1,
-		},
-		ResponseHeaders: http.Header{
-			"Anthropic-Ratelimit-Unified-5h-Status":      []string{"allowed"},
-			"Anthropic-Ratelimit-Unified-5h-Utilization": []string{"0.23"},
-		},
-	})
+	installFakeHost(t, f)
+	id := pingWithReply(t, f, "保活未命中", `{"input_tokens":2,"cache_creation_input_tokens":302619,"output_tokens":1}`)
 	html = renderStatusHTML()
 	if !strings.Contains(html, "未命中") {
 		t.Fatal("status should show cache miss")
@@ -104,19 +96,7 @@ func TestKeepaliveCacheShowsOnStatus(t *testing.T) {
 	if strings.Contains(html, "已暂停") {
 		t.Fatal("first expensive ping must keep the next slot so the paid rewrite can refresh")
 	}
-	recordUsage(pluginapi.UsageRecord{
-		Provider: "claude",
-		Model:    "claude-opus-5",
-		Detail: pluginapi.UsageDetail{
-			InputTokens:         2,
-			CacheCreationTokens: 298100,
-			OutputTokens:        1,
-		},
-		ResponseHeaders: http.Header{
-			"Anthropic-Ratelimit-Unified-5h-Status":      []string{"allowed"},
-			"Anthropic-Ratelimit-Unified-5h-Utilization": []string{"0.41"},
-		},
-	})
+	pingAgain(t, f, id, `{"input_tokens":2,"cache_creation_input_tokens":298100,"output_tokens":1}`)
 	html = renderStatusHTML()
 	if !strings.Contains(html, "已暂停") {
 		t.Fatal("second expensive ping should pause the next slot")
@@ -306,6 +286,7 @@ func TestGuardChatIntercept(t *testing.T) {
 	ledgerLocked(unownedAccountKey).usageEvents = []usageEvent{{At: time.Now(), Units: 950, Keepalive: false}}
 	mu.Unlock()
 	body := claudeBody("别把额度用光", "sys")
+	withRouting()
 	raw, _ := json.Marshal(pluginapi.RequestInterceptRequest{
 		ToFormat: "claude",
 		Model:    "claude-opus-5",
@@ -350,8 +331,21 @@ func TestGuardChatAllowsCompact(t *testing.T) {
 	}
 }
 
+// withRouting marks the host as supporting session routing; the block guard
+// only applies then (decision card 5.8).
+func withRouting() {
+	mu.Lock()
+	hostCaps.RoutingPolicy = true
+	mu.Unlock()
+}
+
+func pageActionHeaders() http.Header {
+	return http.Header{pageActionHeader: []string{"1"}}
+}
+
 func interceptChat(t *testing.T, body []byte) pluginapi.RequestInterceptResponse {
 	t.Helper()
+	withRouting()
 	raw, _ := json.Marshal(pluginapi.RequestInterceptRequest{
 		ToFormat: "claude",
 		Model:    "claude-opus-5",
@@ -428,12 +422,13 @@ func TestKeepaliveUtilDropUnblocksChat(t *testing.T) {
 	if out := interceptChat(t, body); !out.Terminate {
 		t.Fatal("expected stop while over")
 	}
+	slot := keepaliveSlot(unownedAccountKey, "claude-opus-5")
 	mu.Lock()
-	keepaliveActive = 1
+	keepaliveInFlight[slot] = 1
 	mu.Unlock()
 	recordFiveHour("0.40", "")
 	mu.Lock()
-	keepaliveActive = 0
+	delete(keepaliveInFlight, slot)
 	mu.Unlock()
 	if snap := currentBudget(time.Now()); snap.ChatBlocked {
 		t.Fatal("keepalive header drop should unblock chat")
@@ -443,16 +438,18 @@ func TestKeepaliveUtilDropUnblocksChat(t *testing.T) {
 	}
 }
 
-func TestQuotaProbeWhenChatAndKeepaliveStopped(t *testing.T) {
+// An exhausted account (100% / rejected) is not soft-stopped by the plugin:
+// CPA rebinds its sessions, and a request that still lands there goes
+// upstream so Anthropic's own error comes back unchanged.
+func TestExhaustedAccountPassesThroughToUpstream(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	recordFiveHour("0.996", "")
 	body := claudeBody("没有刷新时间时探一次", "sys")
-	if out := interceptChat(t, body); out.Terminate {
-		t.Fatal("one probe chat must pass when both are paused and reset is unknown")
-	}
-	if out := interceptChat(t, body); !out.Terminate {
-		t.Fatal("second chat after probe must stay blocked")
+	for i := 0; i < 2; i++ {
+		if out := interceptChat(t, body); out.Terminate {
+			t.Fatalf("exhausted account must not get a plugin 429 (try %d)", i)
+		}
 	}
 }
 
@@ -462,8 +459,8 @@ func TestNoQuotaProbeWhenResetKnown(t *testing.T) {
 	future := fmt.Sprintf("%d", time.Now().Add(2*time.Hour).Unix())
 	recordFiveHour("0.996", future)
 	body := claudeBody("有刷新时间就不探", "sys")
-	if out := interceptChat(t, body); !out.Terminate {
-		t.Fatal("must not probe when a 5h reset time is already known")
+	if out := interceptChat(t, body); out.Terminate {
+		t.Fatal("exhausted account goes upstream, not a plugin 429")
 	}
 	now := time.Now()
 	if !shouldBlockChat(now, "claude-opus-5", nil, body) {

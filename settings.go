@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -213,7 +215,13 @@ func resetSettingsStateForTest() {
 	mu.Unlock()
 }
 
+// settingsWriteMu serializes the whole save (snapshot, write, rename) so an
+// older snapshot can never land after a newer one. Order: settingsWriteMu, then mu.
+var settingsWriteMu sync.Mutex
+
 func writePersistedSettings() {
+	settingsWriteMu.Lock()
+	defer settingsWriteMu.Unlock()
 	mu.Lock()
 	state := settingsState
 	state.Version = settingsVersion
@@ -232,7 +240,34 @@ func writePersistedSettings() {
 	if path == "" || err != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o644)
+	_ = writeFileAtomic(path, raw, 0o644)
+}
+
+// writeFileAtomic writes to a temp file in the same directory and renames it
+// over path, so a crash or a concurrent reader never sees a half file.
+func writeFileAtomic(path string, raw []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, err = tmp.Write(raw)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(name, perm)
+	}
+	if err == nil {
+		err = os.Rename(name, path)
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
 }
 
 // loadSettingsState reads the settings file. A v1 file (stop_percent /

@@ -39,6 +39,9 @@ type accountLedger struct {
 	fiveHourUtilOK bool
 	fiveHourStatus string
 	fiveHourReset  time.Time
+	// snapshotUntil bounds a seeded 5h snapshot that carried no reset time,
+	// so it cannot outlive its own window. Header samples clear it.
+	snapshotUntil  time.Time
 	lastCalibUtil  float64
 	lastCalibOK    bool
 	unitsPerUtil   float64 // weighted units that move utilization by 1.0 (100%)
@@ -296,6 +299,10 @@ func applyQuotaSnapshot(authID, authIndex, label string, snap quotaSnapshot, now
 			l.fiveHourStatus = "rejected"
 		}
 		l.fiveHourReset = w.ResetsAt
+		l.snapshotUntil = time.Time{}
+		if w.ResetsAt.IsZero() {
+			l.snapshotUntil = snap.CapturedAt.Add(5 * time.Hour)
+		}
 		l.lastCalibUtil = util
 		l.lastCalibOK = true
 		l.quotaSource = quotaSourceSnapshot
