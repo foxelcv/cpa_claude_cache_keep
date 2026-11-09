@@ -11,6 +11,8 @@ type session struct {
 	ID                 string
 	AuthID             string
 	AuthIndex          string
+	PreviousAuthID     string
+	CacheRebuildAt     time.Time
 	Label              string
 	CustomLabel        bool
 	Enabled            bool
@@ -33,6 +35,13 @@ type session struct {
 }
 
 func upsertSession(model, sourceFormat, toFormat string, headers http.Header, body []byte) {
+	upsertSessionOwned(model, sourceFormat, toFormat, headers, body, "", "")
+}
+
+// upsertSessionOwned saves the snapshot and records which account CPA picked.
+// An empty owner keeps the known one; a different owner marks the cache as
+// needing a rebuild on the new account.
+func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Header, body []byte, authID, authIndex string) {
 	if !isKeepaliveCandidate(body) {
 		return
 	}
@@ -67,6 +76,7 @@ func upsertSession(model, sourceFormat, toFormat string, headers http.Header, bo
 		existing.Info = info
 		existing.PingMissStreak = 0
 		existing.PingExpensive = false
+		setSessionOwnerLocked(existing, authID, authIndex, now)
 		return
 	}
 	if sessions == nil {
@@ -85,7 +95,21 @@ func upsertSession(model, sourceFormat, toFormat string, headers http.Header, bo
 		SavedAt:      now,
 		LastSeen:     now,
 		Info:         info,
+		AuthID:       authID,
+		AuthIndex:    authIndex,
 	}
+}
+
+func setSessionOwnerLocked(item *session, authID, authIndex string, now time.Time) {
+	if authID == "" && authIndex == "" {
+		return
+	}
+	if prev := sessionAccountKey(item); prev != unownedAccountKey && prev != accountKey(authID, authIndex) {
+		item.PreviousAuthID = prev
+		item.CacheRebuildAt = now
+	}
+	item.AuthID = authID
+	item.AuthIndex = authIndex
 }
 
 func resolveSessionIDLocked(sid, contentID string) string {

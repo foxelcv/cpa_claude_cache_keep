@@ -205,8 +205,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodRequestInterceptBefore:
 		return handleInterceptBefore(request)
 	case pluginabi.MethodRequestInterceptAfter:
-		saveSnapshot(request)
-		return okEnvelope(pluginapi.RequestInterceptResponse{})
+		return handleInterceptAfter(request)
 	case pluginabi.MethodUsageHandle:
 		handleUsage(request)
 		return okEnvelope(map[string]any{})
@@ -273,37 +272,50 @@ func applyConfig(request []byte) {
 	}
 }
 
-func saveSnapshot(raw []byte) {
+// handleInterceptAfter runs once CPA has picked the account. It records the
+// session's owner from selected_auth metadata and applies that account's
+// guard. Only block mode stops a request here: migrate and the exhausted
+// state are handled by the routing policy, so a request that still lands on
+// the account is let through. A blocked request does not update the
+// snapshot because it never reaches upstream.
+func handleInterceptAfter(raw []byte) ([]byte, error) {
 	var req pluginapi.RequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
 	}
-	if isKeepaliveRequest(req.Headers) {
-		return
+	if isKeepaliveRequest(req.Headers) || !isClaudeUpstream(req.ToFormat, req.Model) || len(req.Body) == 0 {
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
 	}
-	if !isClaudeUpstream(req.ToFormat, req.Model) {
-		return
+	authID, authIndex := selectedAuthFromMetadata(req.Metadata)
+	key := accountKey(authID, authIndex)
+	if isKeepaliveCandidate(req.Body) {
+		// No selected_auth metadata (older host) falls back to the unowned
+		// ledger, which is fed by usage records without an account.
+		if key != unownedAccountKey {
+			mu.Lock()
+			l := ledgerLocked(key)
+			if authID != "" {
+				l.AuthID = authID
+			}
+			if authIndex != "" {
+				l.AuthIndex = authIndex
+			}
+			mu.Unlock()
+		}
+		if resolvedAccountSettingsFor(key).GuardMode == guardModeBlock &&
+			shouldBlockChatForAccount(time.Now(), key, req.Model, req.Headers, req.Body) {
+			return okEnvelope(chatGuardResponseFor(key))
+		}
 	}
-	if len(req.Body) == 0 {
-		return
-	}
-	upsertSession(req.Model, req.SourceFormat, req.ToFormat, req.Headers, req.Body)
+	upsertSessionOwned(req.Model, req.SourceFormat, req.ToFormat, req.Headers, req.Body, authID, authIndex)
+	return okEnvelope(pluginapi.RequestInterceptResponse{})
 }
 
+// handleInterceptBefore never blocks: before credential selection the
+// account is unknown, and a session-level guess would stop requests CPA is
+// about to route to a healthy account.
 func handleInterceptBefore(raw []byte) ([]byte, error) {
-	var req pluginapi.RequestInterceptRequest
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &req)
-	}
-	if isKeepaliveRequest(req.Headers) {
-		return okEnvelope(pluginapi.RequestInterceptResponse{})
-	}
-	if !isClaudeUpstream(req.ToFormat, req.Model) || !isKeepaliveCandidate(req.Body) {
-		return okEnvelope(pluginapi.RequestInterceptResponse{})
-	}
-	if shouldBlockChat(time.Now(), req.Model, req.Headers, req.Body) {
-		return okEnvelope(chatGuardResponse())
-	}
+	_ = raw
 	return okEnvelope(pluginapi.RequestInterceptResponse{})
 }
 
@@ -362,6 +374,18 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		setGuardChat(on)
 		redirect = true
 	}
+	if key, ok := knownAccountKey(queryGet(req.Query, "bulk")); ok {
+		n := setAccountSessionsEnabled(key, queryGet(req.Query, "on") != "0")
+		_ = hostLog(fmt.Sprintf("claude-cache-keepalive bulk toggle: %d sessions", n))
+		redirect = true
+	}
+	if key, ok := knownAccountKey(queryGet(req.Query, "account")); ok {
+		if patch, any := parseAccountPatch(req.Query); any {
+			setAccountSettings(key, patch)
+			go syncRoutingPolicies(time.Now())
+		}
+		redirect = true
+	}
 	if redirect && strings.TrimSpace(req.Path) != "" {
 		return okEnvelope(map[string]any{
 			"StatusCode": http.StatusSeeOther,
@@ -377,6 +401,43 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		},
 		"Body": []byte(renderStatusHTML()),
 	})
+}
+
+// knownAccountKey accepts only accounts the plugin has already seen, so a
+// crafted query cannot create settings for arbitrary keys.
+func knownAccountKey(raw string) (string, bool) {
+	key := strings.TrimSpace(raw)
+	if key == "" || len(key) > 256 {
+		return "", false
+	}
+	mu.Lock()
+	_, ok := ledgers[key]
+	mu.Unlock()
+	return key, ok
+}
+
+func parseAccountPatch(query map[string][]string) (accountSettingsPatch, bool) {
+	var patch accountSettingsPatch
+	found := false
+	if stop, ok := parseStopQuery(queryGet(query, "acc_stop")); ok {
+		patch.StopPercent = &stop
+		found = true
+	}
+	if mode, ok := normalizeGuardMode(queryGet(query, "acc_guard")); ok {
+		patch.GuardMode = &mode
+		found = true
+	}
+	switch queryGet(query, "acc_auto") {
+	case "1", "true", "on":
+		v := true
+		patch.AutoKeepalive = &v
+		found = true
+	case "0", "false", "off":
+		v := false
+		patch.AutoKeepalive = &v
+		found = true
+	}
+	return patch, found
 }
 
 func queryGet(query map[string][]string, key string) string {
@@ -467,7 +528,6 @@ func pingOnce() (bool, int, error) {
 	pinging = true
 	maxTokens := cfg.MaxTokens
 	interval := time.Duration(cfg.IntervalMinutes) * time.Minute
-	messagesURL := cfg.MessagesURL
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
@@ -475,16 +535,19 @@ func pingOnce() (bool, int, error) {
 		mu.Unlock()
 	}()
 
-	targets := dueSnapshots(time.Now(), interval)
-	if currentBudget(time.Now()).KeepalivePaused {
-		return false, 0, nil
+	now := time.Now()
+	var targets []session
+	for _, snap := range dueSnapshots(now, interval) {
+		if effectiveKeepalive(snap.ID, now).Auto {
+			targets = append(targets, snap)
+		}
 	}
 	if len(targets) == 0 {
 		return false, 0, nil
 	}
 	var errs []string
 	for _, snap := range targets {
-		err := pingSession(snap, maxTokens, messagesURL)
+		err := pingSession(snap, maxTokens)
 		recordSessionPing(snap.ID, time.Now(), err)
 		if err != nil {
 			errs = append(errs, snap.Label+": "+err.Error())
@@ -496,16 +559,27 @@ func pingOnce() (bool, int, error) {
 	return true, len(targets), nil
 }
 
-func pingSession(snap session, maxTokens int, messagesURL string) error {
+// pingSession replays the snapshot on the session's own account through
+// host.model.execute. There is no HTTP fallback: without a pinned account
+// the request could land on another account and miss the cache.
+func pingSession(snap session, maxTokens int) error {
 	if len(snap.Body) == 0 {
 		return fmt.Errorf("empty snapshot")
+	}
+	if strings.TrimSpace(snap.AuthID) == "" {
+		return fmt.Errorf("会话还没有归属账号")
 	}
 	body, err := limitOutput(snap.Body, maxTokens)
 	if err != nil {
 		return err
 	}
-	if messagesURL == "" {
-		messagesURL = defaultMessagesURL
+	entry := snap.SourceFormat
+	if entry == "" {
+		entry = "claude"
+	}
+	exit := snap.ToFormat
+	if exit == "" {
+		exit = "claude"
 	}
 	mu.Lock()
 	keepaliveActive++
@@ -520,7 +594,15 @@ func pingSession(snap session, maxTokens int, messagesURL string) error {
 		currentPingID = ""
 		mu.Unlock()
 	}()
-	return replayPing(messagesURL, snap.Headers, body)
+	return executeKeepalive(hostModelExecRequest{
+		EntryProtocol: entry,
+		ExitProtocol:  exit,
+		Model:         snap.Model,
+		Body:          body,
+		Headers:       copyPingHeaders(snap.Headers),
+		AuthID:        snap.AuthID,
+		Path:          "/v1/messages",
+	})
 }
 
 func pingSessionNow(id string) error {
@@ -528,20 +610,19 @@ func pingSessionNow(id string) error {
 	if !ok {
 		return fmt.Errorf("没有这个会话")
 	}
-	if currentBudget(time.Now()).KeepalivePaused {
-		err := fmt.Errorf("5 小时额度已满，手动保活也先停")
+	if gate := effectiveKeepalive(id, time.Now()); !gate.Manual {
+		err := fmt.Errorf("%s", gate.Reason)
 		recordSessionPing(id, time.Now(), err)
 		return err
 	}
 	mu.Lock()
 	maxTokens := cfg.MaxTokens
-	messagesURL := cfg.MessagesURL
 	if item := sessions[id]; item != nil {
 		item.PingExpensive = false
 		item.PingMissStreak = 0
 	}
 	mu.Unlock()
-	err := pingSession(snap, maxTokens, messagesURL)
+	err := pingSession(snap, maxTokens)
 	recordSessionPing(id, time.Now(), err)
 	mu.Lock()
 	lastPingAt = time.Now()

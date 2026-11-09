@@ -1,27 +1,20 @@
 package main
 
 import (
-	"bytes"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
-	"time"
-	"unicode/utf8"
 )
 
+// defaultMessagesURL is kept only so old configs still parse; keepalive no
+// longer loops back over HTTP.
 const defaultMessagesURL = "http://127.0.0.1:8317/v1/messages"
 
-// pingDo sends a keepalive replay through CPA's inbound HTTP path (same gin
-// /v1/messages handler Claude Code uses). Tests replace this.
-var pingDo = httpPingMessages
-
-var pingClient = &http.Client{
-	Timeout: 120 * time.Second,
-	Transport: &http.Transport{
-		Proxy:              nil,
-		DisableCompression: true,
-	},
+// clientCredentialHeaders carry the client's CPA key. host.model.execute
+// runs inside CPA with the pinned account's own credential, so they are
+// dropped instead of being forwarded.
+var clientCredentialHeaders = map[string]bool{
+	"Authorization": true,
+	"X-Api-Key":     true,
 }
 
 var hopByHopHeaders = map[string]bool{
@@ -55,7 +48,7 @@ func copyPingHeaders(headers http.Header) http.Header {
 		if hopByHopHeaders[http.CanonicalHeaderKey(key)] {
 			continue
 		}
-		if strings.EqualFold(key, keepaliveHeaderKey) {
+		if strings.EqualFold(key, keepaliveHeaderKey) || clientCredentialHeaders[http.CanonicalHeaderKey(key)] {
 			continue
 		}
 		out[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
@@ -65,40 +58,4 @@ func copyPingHeaders(headers http.Header) http.Header {
 		out.Set("Content-Type", "application/json")
 	}
 	return out
-}
-
-func httpPingMessages(url string, headers http.Header, body []byte) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header = cloneHeader(headers)
-	resp, err := pingClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, raw, nil
-}
-
-func replayPing(messagesURL string, headers http.Header, body []byte) error {
-	status, raw, err := pingDo(messagesURL, copyPingHeaders(headers), body)
-	if err != nil {
-		return err
-	}
-	if status >= 200 && status < 300 {
-		return nil
-	}
-	msg := strings.TrimSpace(string(raw))
-	if utf8.RuneCountInString(msg) > 300 {
-		msg = string([]rune(msg)[:300]) + "…"
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return fmt.Errorf("POST %s: %d %s", messagesURL, status, msg)
 }

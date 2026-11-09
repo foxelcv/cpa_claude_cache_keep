@@ -17,6 +17,9 @@ type fakeHost struct {
 	authJSON    map[string]string
 	policyCalls []routingPolicyRequest
 	files       []hostAuthFile
+	execCalls   []hostModelExecRequest
+	execErr     error
+	execStatus  int
 }
 
 func (f *fakeHost) call(method string, payload any) (json.RawMessage, error) {
@@ -27,7 +30,19 @@ func (f *fakeHost) call(method string, payload any) (json.RawMessage, error) {
 		if f.noExec {
 			return nil, errors.New("plugin_error: unsupported host callback " + method)
 		}
-		return nil, errors.New("decode host model execution request: bad")
+		req, ok := payload.(hostModelExecRequest)
+		if !ok {
+			return nil, errors.New("decode host model execution request: bad")
+		}
+		f.execCalls = append(f.execCalls, req)
+		if f.execErr != nil {
+			return nil, f.execErr
+		}
+		status := f.execStatus
+		if status == 0 {
+			status = 200
+		}
+		return json.Marshal(map[string]any{"status_code": status, "body": []byte(`{"type":"message"}`)})
 	case methodHostAuthList:
 		return json.Marshal(map[string]any{"files": f.files})
 	case methodHostAuthGet:

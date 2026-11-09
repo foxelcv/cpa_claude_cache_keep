@@ -167,6 +167,8 @@ func effectiveKeepalive(id string, now time.Time) keepaliveGate {
 		return keepaliveGate{Reason: "当前 CPA 不支持按账号发保活（缺 host.model.execute），保活已停用"}
 	case !enabled:
 		return keepaliveGate{Reason: "会话没勾选保活"}
+	case key == unownedAccountKey:
+		return keepaliveGate{Reason: "还没看到这个对话走哪个账号，下次对话后才能保活"}
 	}
 	snap := accountBudget(key, now)
 	if snap.KeepalivePaused {

@@ -311,7 +311,7 @@ func TestGuardChatIntercept(t *testing.T) {
 		Model:    "claude-opus-5",
 		Body:     body,
 	})
-	resp, err := handleInterceptBefore(raw)
+	resp, err := handleInterceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func interceptChat(t *testing.T, body []byte) pluginapi.RequestInterceptResponse
 		Model:    "claude-opus-5",
 		Body:     body,
 	})
-	resp, err := handleInterceptBefore(raw)
+	resp, err := handleInterceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestSaveSnapshotSkipsKeepaliveReplay(t *testing.T) {
 		Body:     body,
 		Headers:  withKeepaliveHeader(nil),
 	})
-	saveSnapshot(raw)
+	_, _ = handleInterceptAfter(raw)
 	if len(listSessions()) != 0 {
 		t.Fatal("keepalive replay must not reset last request time")
 	}
@@ -859,7 +859,7 @@ func terminatedChat(t *testing.T, body []byte) bool {
 		Model:    "claude-opus-5",
 		Body:     body,
 	})
-	resp, err := handleInterceptBefore(raw)
+	resp, err := handleInterceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -244,8 +244,8 @@ func TestCopyPingHeaders(t *testing.T) {
 		"X-Claude-Code-Session-Id": []string{"sess-1"},
 	}
 	out := copyPingHeaders(in)
-	if out.Get("Authorization") != "Bearer test" {
-		t.Fatal("keep auth")
+	if out.Get("Authorization") != "" {
+		t.Fatal("client CPA key must not be forwarded to host.model.execute")
 	}
 	if out.Get("Anthropic-Beta") == "" || out.Get("X-Claude-Code-Session-Id") != "sess-1" {
 		t.Fatal("keep claude headers")
@@ -261,62 +261,29 @@ func TestCopyPingHeaders(t *testing.T) {
 	}
 }
 
-func TestPingSessionPostsToMessages(t *testing.T) {
-	resetSessionsForTest()
-	t.Cleanup(resetSessionsForTest)
-	var gotURL string
-	var gotBody []byte
-	var gotKeep, gotAuth, gotBeta string
-	orig := pingDo
-	pingDo = func(url string, headers http.Header, body []byte) (int, []byte, error) {
-		gotURL = url
-		gotBody = append([]byte(nil), body...)
-		gotKeep = headers.Get(keepaliveHeaderKey)
-		gotAuth = headers.Get("Authorization")
-		gotBeta = headers.Get("Anthropic-Beta")
-		return http.StatusOK, []byte(`{"type":"message"}`), nil
-	}
-	t.Cleanup(func() { pingDo = orig })
-
-	err := pingSession(session{
-		ID:    "s1",
-		Model: "claude-opus-5",
-		Body:  []byte(`{"model":"claude-opus-5","max_tokens":32000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`),
-		Headers: http.Header{
-			"Authorization":  []string{"Bearer cpa-key"},
-			"Anthropic-Beta": []string{"prompt-caching-2024-07-31"},
-		},
-	}, 1, "http://127.0.0.1:8317/v1/messages")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotURL != "http://127.0.0.1:8317/v1/messages" {
-		t.Fatalf("url=%q", gotURL)
-	}
-	if gotKeep != "1" || gotAuth != "Bearer cpa-key" || gotBeta != "prompt-caching-2024-07-31" {
-		t.Fatalf("headers keep=%q auth=%q beta=%q", gotKeep, gotAuth, gotBeta)
-	}
-	if !strings.Contains(string(gotBody), `"max_tokens":1`) {
-		t.Fatalf("body=%s", gotBody)
-	}
-	if strings.Contains(string(gotBody), `"stream":true`) {
-		t.Fatal("stream should be false")
-	}
-}
-
 func TestPingSessionRejectsNonOK(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
-	orig := pingDo
-	pingDo = func(url string, headers http.Header, body []byte) (int, []byte, error) {
-		return http.StatusUnauthorized, []byte(`{"error":{"message":"missing key"}}`), nil
-	}
-	t.Cleanup(func() { pingDo = orig })
+	installFakeHost(t, &fakeHost{execStatus: http.StatusUnauthorized})
 	err := pingSession(session{
-		Body: []byte(`{"model":"claude-opus-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`),
-	}, 1, defaultMessagesURL)
+		AuthID: "auth-a",
+		Body:   []byte(`{"model":"claude-opus-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`),
+	}, 1)
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPingSessionRequiresOwner(t *testing.T) {
+	resetSessionsForTest()
+	t.Cleanup(resetSessionsForTest)
+	f := &fakeHost{}
+	installFakeHost(t, f)
+	if err := pingSession(session{Body: claudeBody("hi", "sys")}, 1); err == nil {
+		t.Fatal("unowned ping must fail")
+	}
+	if len(f.execCalls) != 0 {
+		t.Fatal("unowned ping must not reach the host")
 	}
 }
 

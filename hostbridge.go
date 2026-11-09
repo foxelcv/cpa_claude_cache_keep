@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +20,64 @@ const (
 
 // hostCall is swapped in tests; production goes through the C host API.
 var hostCall = callHost
+
+// hostModelExecRequest mirrors pluginapi.HostModelExecutionRequest. AuthID
+// pins the call to one credential, so keepalive never lands on another
+// account's cache.
+type hostModelExecRequest struct {
+	EntryProtocol string      `json:"entry_protocol"`
+	ExitProtocol  string      `json:"exit_protocol"`
+	Model         string      `json:"model"`
+	Stream        bool        `json:"stream"`
+	Body          []byte      `json:"body"`
+	Headers       http.Header `json:"headers"`
+	AuthID        string      `json:"auth_id,omitempty"`
+	Path          string      `json:"path,omitempty"`
+}
+
+type hostModelExecResponse struct {
+	StatusCode int    `json:"status_code"`
+	Body       []byte `json:"body"`
+}
+
+// executeKeepalive sends one keepalive through host.model.execute. Upstream
+// errors come back as the host's error text, unchanged.
+func executeKeepalive(req hostModelExecRequest) error {
+	raw, err := hostCall(methodHostModelExecute, req)
+	if err != nil {
+		return err
+	}
+	var resp hostModelExecResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("decode %s: %w", methodHostModelExecute, err)
+	}
+	if resp.StatusCode == 0 || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	msg := strings.TrimSpace(string(resp.Body))
+	if msg == "" {
+		msg = http.StatusText(resp.StatusCode)
+	}
+	return fmt.Errorf("%d %s", resp.StatusCode, msg)
+}
+
+// selectedAuthFromMetadata reads the credential CPA picked for this attempt.
+func selectedAuthFromMetadata(meta map[string]any) (authID, authIndex string) {
+	return metadataString(meta["selected_auth_id"]), metadataString(meta["selected_auth_index"])
+}
+
+func metadataString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	case json.Number:
+		return t.String()
+	default:
+		return ""
+	}
+}
 
 type hostAuthFile struct {
 	ID        string `json:"id"`

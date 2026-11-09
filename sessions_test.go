@@ -281,24 +281,18 @@ func TestHandleStatusToggleRedirects(t *testing.T) {
 func TestHandleStatusPingRedirects(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
-	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("手动保活", "sys"))
+	f := &fakeHost{}
+	installFakeHost(t, f)
+	mu.Lock()
+	hostCaps = hostCapabilities{ModelExecute: true, Probed: true}
+	mu.Unlock()
+	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, claudeBody("手动保活", "sys"), "auth-a", "1")
 	id := listSessions()[0].ID
-	setSessionEnabled(id, false)
+	setSessionEnabled(id, true)
 	mu.Lock()
 	sessions[id].PingExpensive = true
-		sessions[id].PingMissStreak = 2
+	sessions[id].PingMissStreak = 2
 	mu.Unlock()
-
-	var gotID string
-	orig := pingDo
-	pingDo = func(url string, headers http.Header, body []byte) (int, []byte, error) {
-		gotID = id
-		if !strings.Contains(string(body), `"max_tokens":1`) {
-			t.Fatalf("body=%s", body)
-		}
-		return http.StatusOK, []byte(`{"type":"message"}`), nil
-	}
-	t.Cleanup(func() { pingDo = orig })
 
 	raw, err := json.Marshal(pluginapi.ManagementRequest{
 		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
@@ -322,8 +316,8 @@ func TestHandleStatusPingRedirects(t *testing.T) {
 	if out.StatusCode != http.StatusSeeOther {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
-	if gotID != id {
-		t.Fatal("did not ping this session")
+	if len(f.execCalls) != 1 || f.execCalls[0].AuthID != "auth-a" || !strings.Contains(string(f.execCalls[0].Body), `"max_tokens":1`) {
+		t.Fatalf("did not ping this session on its account: %+v", f.execCalls)
 	}
 	got := listSessions()[0]
 	if got.LastPingAt.IsZero() {
@@ -336,8 +330,8 @@ func TestHandleStatusPingRedirects(t *testing.T) {
 	if next.Sub(got.LastPingAt) < 49*time.Minute || next.Sub(got.LastPingAt) > 51*time.Minute {
 		t.Fatalf("manual ping should push next auto ping ~50m out, next=%s ping=%s", next, got.LastPingAt)
 	}
-	if got.Enabled {
-		t.Fatal("manual ping should not re-enable the session")
+	if !got.Enabled {
+		t.Fatal("manual ping must not change the session switch")
 	}
 }
 
