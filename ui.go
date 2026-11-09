@@ -492,9 +492,10 @@ func clampPct(v float64) int {
 
 func buildSessionView(item session, now time.Time, interval time.Duration, labels map[string]string) sessionView {
 	gate := effectiveKeepalive(item.ID, now)
+	title, titleSource := item.displayTitle()
 	sv := sessionView{
 		ID:          item.ID,
-		Title:       item.Label,
+		Title:       title,
 		Model:       dash(item.Model),
 		Messages:    dashInt(item.Info.MessageCount),
 		ShortID:     shortID(item.ID),
@@ -512,9 +513,7 @@ func buildSessionView(item session, now time.Time, interval time.Duration, label
 		LastPingTxt: shortClock(item.LastPingAt),
 		seen:        item.LastSeen,
 	}
-	if item.CustomLabel {
-		sv.TitleSource = "custom"
-	}
+	sv.TitleSource = titleSource
 	if sv.Verdict == "—" {
 		sv.Verdict = "尚无保活"
 	}
@@ -1091,7 +1090,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
       <div class="r {{.RowClass}}" role="row" id="s-{{.ID}}" data-id="{{.ID}}" data-filter="{{.Filter}}" data-title="{{.Title}}" data-on="{{if .Enabled}}1{{else}}0{{end}}">
         <div role="cell"><button class="switch" type="button" role="switch" data-act="toggle" aria-checked="{{if .Enabled}}true{{else}}false{{end}}" aria-label="保活：{{.Title}}"><span class="track"></span></button></div>
         <div role="cell">
-          <div class="title"><span class="t" data-act="rename" title="{{.Title}}（点击改名）" tabindex="0">{{.Title}}</span>{{if eq .TitleSource "custom"}}<span class="src" title="自定义名">✎</span>{{end}}{{if .ChipText}}<span class="chip {{.ChipClass}}"{{if .ChipTitle}} title="{{.ChipTitle}}"{{end}}><svg class="i" aria-hidden="true"><use href="#{{.ChipIcon}}"/></svg>{{.ChipText}}</span>{{end}}</div>
+          <div class="title"><span class="t" data-act="rename" title="{{.Title}}（点击改名）" tabindex="0">{{.Title}}</span>{{if eq .TitleSource "custom"}}<span class="src" title="自定义名">✎</span>{{else if eq .TitleSource "ai"}}<span class="src" title="Claude Code 生成的标题">AI</span>{{end}}{{if .ChipText}}<span class="chip {{.ChipClass}}"{{if .ChipTitle}} title="{{.ChipTitle}}"{{end}}><svg class="i" aria-hidden="true"><use href="#{{.ChipIcon}}"/></svg>{{.ChipText}}</span>{{end}}</div>
           <div class="meta num" title="TTL {{.CacheTTL}} · 请求体 {{.BodySize}} · 最近请求 {{.SeenText}}">{{.Model}} · {{.Messages}} 条 · {{.ShortID}} · 最近 <time datetime="{{.SeenISO}}" data-fmt="rel">{{.SeenText}}</time></div>
           {{if .Error}}<div class="rowerr" role="button" tabindex="0" data-act="err" title="{{.Error}}">{{.Error}}</div>{{end}}
         </div>

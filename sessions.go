@@ -15,6 +15,7 @@ type session struct {
 	CacheRebuildAt     time.Time
 	Label              string
 	CustomLabel        bool
+	AITitle            string
 	Enabled            bool
 	Model              string
 	SourceFormat       string
@@ -45,6 +46,11 @@ func upsertSession(model, sourceFormat, toFormat string, headers http.Header, bo
 // needing a rebuild on the new account.
 func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Header, body []byte, authID, authIndex string) {
 	if !isKeepaliveCandidate(body) {
+		return
+	}
+	if isTitleRequest(body) {
+		// Claude Code's naming request shares the session id; keep it out
+		// of the snapshot so keepalive keeps replaying the real turn.
 		return
 	}
 	kind := subagentKind(headers, body)
@@ -99,6 +105,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		Info:         info,
 		AuthID:       authID,
 		AuthIndex:    authIndex,
+		AITitle:      takePendingTitleLocked(id),
 	}
 }
 
@@ -141,6 +148,9 @@ func rekeySessionLocked(item *session, newID string) {
 			dest.CustomLabel = true
 			dest.Label = item.Label
 		}
+		if dest.AITitle == "" {
+			dest.AITitle = item.AITitle
+		}
 		if item.Enabled {
 			dest.Enabled = true
 		}
@@ -152,6 +162,9 @@ func rekeySessionLocked(item *session, newID string) {
 	}
 	delete(sessions, oldID)
 	item.ID = newID
+	if t := takePendingTitleLocked(newID); t != "" {
+		item.AITitle = t
+	}
 	if sessions == nil {
 		sessions = map[string]*session{}
 	}
@@ -358,8 +371,12 @@ func resetSessionsForTest() {
 	lastSubagentAt = time.Time{}
 	lastSubagentKind = ""
 	lastSubagentLabel = ""
+	pendingTitles = map[string]pendingTitle{}
 	cfg = defaultConfig()
 	settingsPath = ""
 	persistSettings = false
 	mu.Unlock()
+	titleMu.Lock()
+	titleCaptures = map[string]*titleCapture{}
+	titleMu.Unlock()
 }

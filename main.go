@@ -95,9 +95,11 @@ type registration struct {
 }
 
 type registrationCapabilities struct {
-	RequestInterceptor bool `json:"request_interceptor"`
-	ManagementAPI      bool `json:"management_api"`
-	UsagePlugin        bool `json:"usage_plugin"`
+	RequestInterceptor     bool `json:"request_interceptor"`
+	ResponseInterceptor    bool `json:"response_interceptor"`
+	StreamChunkInterceptor bool `json:"response_stream_interceptor"`
+	ManagementAPI          bool `json:"management_api"`
+	UsagePlugin            bool `json:"usage_plugin"`
 }
 
 type statusPage struct {
@@ -206,6 +208,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return handleInterceptBefore(request)
 	case pluginabi.MethodRequestInterceptAfter:
 		return handleInterceptAfter(request)
+	case pluginabi.MethodResponseInterceptStreamChunk:
+		return handleStreamChunk(request)
+	case pluginabi.MethodResponseInterceptAfter:
+		return handleResponseAfter(request)
 	case pluginabi.MethodUsageHandle:
 		handleUsage(request)
 		return okEnvelope(map[string]any{})
@@ -224,9 +230,14 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
+// pluginSchemaVersion is 5 so the host stops resending up to 1 MiB of
+// stream history with every chunk; the title reader needs only the current
+// chunk. Hosts older than schema 5 cannot load this plugin.
+const pluginSchemaVersion uint32 = 5
+
 func pluginRegistration() registration {
 	return registration{
-		SchemaVersion: pluginabi.SchemaVersion,
+		SchemaVersion: pluginSchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginID,
 			Version:          pluginVersion,
@@ -246,9 +257,11 @@ func pluginRegistration() registration {
 			},
 		},
 		Capabilities: registrationCapabilities{
-			RequestInterceptor: true,
-			ManagementAPI:      true,
-			UsagePlugin:        true,
+			RequestInterceptor:     true,
+			ResponseInterceptor:    true,
+			StreamChunkInterceptor: true,
+			ManagementAPI:          true,
+			UsagePlugin:            true,
 		},
 	}
 }
