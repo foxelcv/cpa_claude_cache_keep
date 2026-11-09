@@ -192,10 +192,12 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodPluginRegister:
 		applyConfig(request)
 		startLoop()
+		go refreshAndSync()
 		return okEnvelope(pluginRegistration())
 	case pluginabi.MethodPluginReconfigure:
 		applyConfig(request)
 		startLoop()
+		go refreshAndSync()
 		return okEnvelope(pluginRegistration())
 	case pluginabi.MethodPluginShutdown:
 		stopLoop()
@@ -258,18 +260,17 @@ func applyConfig(request []byte) {
 		_ = json.Unmarshal(request, &req)
 	}
 	next := parseConfig(req.ConfigYAML)
-	if saved, ok := loadPersistedSettings(); ok {
-		if saved.StopPercent != 0 {
-			next.ReservePercent = 100 - saved.StopPercent
-		}
-		if saved.GuardChat != nil {
-			v := *saved.GuardChat
-			next.GuardChat = &v
-		}
-	}
+	state, v1Raw, loaded := loadSettingsState()
 	mu.Lock()
 	cfg = next
+	if loaded {
+		settingsState = state
+	}
 	mu.Unlock()
+	if v1Raw != nil {
+		backupV1Settings(v1Raw)
+		writePersistedSettings()
+	}
 }
 
 func saveSnapshot(raw []byte) {
@@ -315,6 +316,15 @@ func handleUsage(raw []byte) {
 		return
 	}
 	recordUsage(rec)
+	go syncRoutingPolicies(time.Now())
+}
+
+// refreshAndSync runs after register: CPA keeps routing policies in memory
+// only, so they are rebuilt from the account state on every start.
+func refreshAndSync() {
+	caps, seeded := refreshHostState(time.Now())
+	_ = hostLog(fmt.Sprintf("claude-cache-keepalive: host model_execute=%v routing_policy=%v quota_snapshots=%d", caps.ModelExecute, caps.RoutingPolicy, seeded))
+	syncRoutingPolicies(time.Now())
 }
 
 func handleStatusRequest(raw []byte) ([]byte, error) {
@@ -426,6 +436,7 @@ func pingLoop(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-ticker.C:
+			syncRoutingPolicies(time.Now())
 			sent, n, err := pingOnce()
 			if !sent {
 				continue

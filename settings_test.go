@@ -56,12 +56,12 @@ func TestSetStopPercentPersistsAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var saved persistedSettings
+	var saved persistedSettingsV2
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.StopPercent != 90 {
-		t.Fatalf("saved=%d", saved.StopPercent)
+	if saved.Version != 2 || saved.Defaults.StopPercent != 90 {
+		t.Fatalf("saved=%+v", saved)
 	}
 
 	mu.Lock()
@@ -149,7 +149,7 @@ func TestHandleStatusGuardRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(saved), `"guard_chat": false`) {
+	if !strings.Contains(string(saved), `"guard_mode": "off"`) {
 		t.Fatalf("saved=%s", saved)
 	}
 

@@ -9,6 +9,8 @@ import (
 
 type session struct {
 	ID                 string
+	AuthID             string
+	AuthIndex          string
 	Label              string
 	CustomLabel        bool
 	Enabled            bool
@@ -319,24 +321,13 @@ func resetSessionsForTest() {
 	lastErr = ""
 	loopStartedAt = time.Time{}
 	pinging = false
-	usageEvents = nil
-	observedBudget = 0
-	limitHitUntil = time.Time{}
+	ledgers = map[string]*accountLedger{}
+	hostCaps = hostCapabilities{}
+	lastPushedPolicy = map[string]routingPolicy{}
+	hostCall = callHost
 	keepaliveActive = 0
 	currentPingID = ""
-	fiveHourUtil = 0
-	fiveHourUtilOK = false
-	fiveHourStatus = ""
-	lastCalibUtil = 0
-	lastCalibOK = false
-	unitsPerUtil = 0
-	quotaSamples = nil
-	fiveHourReset = time.Time{}
-	sevenDayUtil = 0
-	sevenDayUtilOK = false
-	sevenDayStatus = ""
-	sevenDayReset = time.Time{}
-	quotaProbeUsed = false
+	settingsState = persistedSettingsV2{}
 	subagentSkipped = 0
 	lastSubagentAt = time.Time{}
 	lastSubagentKind = ""

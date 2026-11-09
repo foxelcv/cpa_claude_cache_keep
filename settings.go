@@ -50,10 +50,93 @@ func resolvedSettingsPath() string {
 	return ""
 }
 
+const (
+	guardModeOff     = "off"
+	guardModeBlock   = "block"
+	guardModeMigrate = "migrate"
+	settingsVersion  = 2
+)
+
+// accountSettingsJSON is one settings block on disk. Zero values mean
+// "inherit": defaults inherit from plugin config, accounts from defaults.
+type accountSettingsJSON struct {
+	StopPercent   int    `json:"stop_percent,omitempty"`
+	GuardMode     string `json:"guard_mode,omitempty"`
+	AutoKeepalive *bool  `json:"auto_keepalive,omitempty"`
+}
+
+type persistedSettingsV2 struct {
+	Version  int                            `json:"version"`
+	Defaults accountSettingsJSON            `json:"defaults"`
+	Accounts map[string]accountSettingsJSON `json:"accounts,omitempty"`
+}
+
+type accountSettingsPatch struct {
+	StopPercent   *int
+	GuardMode     *string
+	AutoKeepalive *bool
+}
+
+type resolvedAccountSettings struct {
+	StopPercent   int
+	GuardMode     string
+	AutoKeepalive bool
+}
+
+var settingsState persistedSettingsV2
+
+func normalizeGuardMode(raw string) (string, bool) {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case guardModeOff, "0", "false":
+		return guardModeOff, true
+	case guardModeBlock, "1", "true", "on":
+		return guardModeBlock, true
+	case guardModeMigrate:
+		return guardModeMigrate, true
+	default:
+		return "", false
+	}
+}
+
+func overlaySettings(base resolvedAccountSettings, over accountSettingsJSON) resolvedAccountSettings {
+	if over.StopPercent != 0 {
+		base.StopPercent = clampStopPercent(over.StopPercent)
+	}
+	if mode, ok := normalizeGuardMode(over.GuardMode); ok {
+		base.GuardMode = mode
+	}
+	if over.AutoKeepalive != nil {
+		base.AutoKeepalive = *over.AutoKeepalive
+	}
+	return base
+}
+
+func resolvedAccountSettingsLocked(key string) resolvedAccountSettings {
+	out := resolvedAccountSettings{
+		StopPercent: stopPercentFromReserve(cfg.ReservePercent),
+		GuardMode:   guardModeOff,
+	}
+	if cfg.guardChat() {
+		out.GuardMode = guardModeBlock
+	}
+	out = overlaySettings(out, settingsState.Defaults)
+	if acct, ok := settingsState.Accounts[key]; ok {
+		out = overlaySettings(out, acct)
+	}
+	return out
+}
+
+func resolvedAccountSettingsFor(key string) resolvedAccountSettings {
+	mu.Lock()
+	defer mu.Unlock()
+	return resolvedAccountSettingsLocked(key)
+}
+
 func setStopPercent(stop int) int {
 	stop = clampStopPercent(stop)
 	mu.Lock()
 	cfg.ReservePercent = 100 - stop
+	settingsState.Defaults.StopPercent = stop
 	mu.Unlock()
 	writePersistedSettings()
 	return stop
@@ -62,43 +145,122 @@ func setStopPercent(stop int) int {
 func setGuardChat(on bool) {
 	mu.Lock()
 	cfg.GuardChat = &on
+	settingsState.Defaults.GuardMode = guardModeOff
+	if on {
+		settingsState.Defaults.GuardMode = guardModeBlock
+	}
 	mu.Unlock()
 	writePersistedSettings()
 }
 
-func writePersistedSettings() {
-	mu.Lock()
-	stop := stopPercentFromReserve(cfg.ReservePercent)
-	guard := cfg.guardChat()
-	path := resolvedSettingsPath()
-	mu.Unlock()
-	if path == "" {
-		return
+func applySettingsPatch(cur accountSettingsJSON, patch accountSettingsPatch) accountSettingsJSON {
+	if patch.StopPercent != nil {
+		cur.StopPercent = clampStopPercent(*patch.StopPercent)
 	}
-	g := guard
-	raw, err := json.MarshalIndent(persistedSettings{StopPercent: stop, GuardChat: &g}, "", "  ")
-	if err == nil {
-		_ = os.WriteFile(path, raw, 0o644)
+	if patch.GuardMode != nil {
+		if mode, ok := normalizeGuardMode(*patch.GuardMode); ok {
+			cur.GuardMode = mode
+		}
 	}
+	if patch.AutoKeepalive != nil {
+		v := *patch.AutoKeepalive
+		cur.AutoKeepalive = &v
+	}
+	return cur
 }
 
-func loadPersistedSettings() (persistedSettings, bool) {
+func setAccountSettings(key string, patch accountSettingsPatch) resolvedAccountSettings {
+	mu.Lock()
+	if settingsState.Accounts == nil {
+		settingsState.Accounts = map[string]accountSettingsJSON{}
+	}
+	settingsState.Accounts[key] = applySettingsPatch(settingsState.Accounts[key], patch)
+	out := resolvedAccountSettingsLocked(key)
+	mu.Unlock()
+	writePersistedSettings()
+	return out
+}
+
+func resetSettingsStateForTest() {
+	mu.Lock()
+	settingsState = persistedSettingsV2{}
+	mu.Unlock()
+}
+
+func writePersistedSettings() {
+	mu.Lock()
+	state := settingsState
+	state.Version = settingsVersion
+	if state.Defaults.StopPercent == 0 {
+		state.Defaults.StopPercent = stopPercentFromReserve(cfg.ReservePercent)
+	}
+	if state.Defaults.GuardMode == "" {
+		state.Defaults.GuardMode = guardModeOff
+		if cfg.guardChat() {
+			state.Defaults.GuardMode = guardModeBlock
+		}
+	}
+	path := resolvedSettingsPath()
+	raw, err := json.MarshalIndent(state, "", "  ")
+	mu.Unlock()
+	if path == "" || err != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
+// loadSettingsState reads the settings file. A v1 file (stop_percent /
+// guard_chat at top level) is migrated into defaults with auto keepalive on,
+// so sessions that were already being kept alive keep going after upgrade.
+func loadSettingsState() (state persistedSettingsV2, migratedRaw []byte, ok bool) {
 	path := resolvedSettingsPath()
 	if path == "" {
-		return persistedSettings{}, false
+		return persistedSettingsV2{}, nil, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {
-		return persistedSettings{}, false
+		return persistedSettingsV2{}, nil, false
 	}
-	var saved persistedSettings
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		return persistedSettings{}, false
+	var probe struct {
+		Version int `json:"version"`
 	}
-	if saved.StopPercent != 0 {
-		saved.StopPercent = clampStopPercent(saved.StopPercent)
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return persistedSettingsV2{}, nil, false
 	}
-	return saved, saved.StopPercent != 0 || saved.GuardChat != nil
+	if probe.Version >= settingsVersion {
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return persistedSettingsV2{}, nil, false
+		}
+		return state, nil, true
+	}
+	var v1 persistedSettings
+	if err := json.Unmarshal(raw, &v1); err != nil {
+		return persistedSettingsV2{}, nil, false
+	}
+	on := true
+	state = persistedSettingsV2{Version: settingsVersion, Defaults: accountSettingsJSON{AutoKeepalive: &on}}
+	if v1.StopPercent != 0 {
+		state.Defaults.StopPercent = clampStopPercent(v1.StopPercent)
+	}
+	if v1.GuardChat != nil {
+		state.Defaults.GuardMode = guardModeOff
+		if *v1.GuardChat {
+			state.Defaults.GuardMode = guardModeBlock
+		}
+	}
+	return state, raw, true
+}
+
+func backupV1Settings(raw []byte) {
+	path := resolvedSettingsPath()
+	if path == "" || len(raw) == 0 {
+		return
+	}
+	bak := path + ".v1.bak"
+	if _, err := os.Stat(bak); err == nil {
+		return
+	}
+	_ = os.WriteFile(bak, raw, 0o644)
 }
 
 func parseGuardQuery(raw string) (bool, bool) {

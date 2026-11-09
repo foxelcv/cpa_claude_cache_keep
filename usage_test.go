@@ -141,7 +141,7 @@ func TestKeepaliveReserveBlocksChatWhenBudgetKnown(t *testing.T) {
 	mu.Lock()
 	cfg.FiveHourBudget = 100000
 	cfg.ReservePercent = 10
-	usageEvents = []usageEvent{{At: time.Now(), Units: 91000, Keepalive: false}}
+	ledgerLocked(unownedAccountKey).usageEvents = []usageEvent{{At: time.Now(), Units: 91000, Keepalive: false}}
 	mu.Unlock()
 	snap := currentBudget(time.Now())
 	if !snap.ChatBlocked {
@@ -247,7 +247,7 @@ func TestKeepaliveNotPausedJustBecauseItUsedASlice(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 	mu.Lock()
 	cfg.ReservePercent = 10
-	usageEvents = []usageEvent{
+	ledgerLocked(unownedAccountKey).usageEvents = []usageEvent{
 		{At: time.Now(), Units: 90000, Keepalive: false},
 		{At: time.Now(), Units: 20000, Keepalive: true},
 	}
@@ -262,7 +262,7 @@ func TestSessionLimitTeachesBudget(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	mu.Lock()
-	usageEvents = []usageEvent{{At: time.Now(), Units: 50000, Keepalive: false}}
+	ledgerLocked(unownedAccountKey).usageEvents = []usageEvent{{At: time.Now(), Units: 50000, Keepalive: false}}
 	mu.Unlock()
 	recordUsage(pluginapi.UsageRecord{
 		Provider: "claude",
@@ -271,8 +271,8 @@ func TestSessionLimitTeachesBudget(t *testing.T) {
 		Failure:  pluginapi.UsageFailure{StatusCode: 429, Body: "You've hit your session limit"},
 	})
 	mu.Lock()
-	got := observedBudget
-	until := limitHitUntil
+	got := ledgerLocked(unownedAccountKey).observedBudget
+	until := ledgerLocked(unownedAccountKey).limitHitUntil
 	mu.Unlock()
 	if got != 50000 {
 		t.Fatalf("observed=%d", got)
@@ -303,7 +303,7 @@ func TestGuardChatIntercept(t *testing.T) {
 	mu.Lock()
 	cfg.FiveHourBudget = 1000
 	cfg.ReservePercent = 10
-	usageEvents = []usageEvent{{At: time.Now(), Units: 950, Keepalive: false}}
+	ledgerLocked(unownedAccountKey).usageEvents = []usageEvent{{At: time.Now(), Units: 950, Keepalive: false}}
 	mu.Unlock()
 	body := claudeBody("别把额度用光", "sys")
 	raw, _ := json.Marshal(pluginapi.RequestInterceptRequest{
@@ -774,7 +774,7 @@ func TestCalibratesUnitsPerUtilFromChat(t *testing.T) {
 		ResponseHeaders: hdr("0.90"),
 	})
 	mu.Lock()
-	got := unitsPerUtil
+	got := ledgerLocked(unownedAccountKey).unitsPerUtil
 	mu.Unlock()
 	// 10000 uncached + 5 output = 10005 units over 0.10 utilization.
 	if got < 90000 || got > 110000 {
@@ -787,9 +787,9 @@ func TestOvershootPredictionDoesNotBlock(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 	body := claudeBody("别把额度用光", "sys")
 	mu.Lock()
-	fiveHourUtil = 0.90
-	fiveHourUtilOK = true
-	unitsPerUtil = 100000
+	ledgerLocked(unownedAccountKey).fiveHourUtil = 0.90
+	ledgerLocked(unownedAccountKey).fiveHourUtilOK = true
+	ledgerLocked(unownedAccountKey).unitsPerUtil = 100000
 	id := sessionKey("claude-opus-5", nil, body)
 	sessions[id] = &session{ID: id, Model: "claude-opus-5", Body: body, LastChatUnits: 15000}
 	mu.Unlock()
@@ -841,11 +841,11 @@ func TestWindowResetClearsCalibration(t *testing.T) {
 		ResponseHeaders: hdr("0.10"),
 	})
 	mu.Lock()
-	got := unitsPerUtil
-	ok := lastCalibOK
+	got := ledgerLocked(unownedAccountKey).unitsPerUtil
+	ok := ledgerLocked(unownedAccountKey).lastCalibOK
 	mu.Unlock()
 	if got != 0 {
-		t.Fatalf("calibration should reset after window drop, unitsPerUtil=%v", got)
+		t.Fatalf("calibration should reset after window drop, ledgerLocked(unownedAccountKey).unitsPerUtil=%v", got)
 	}
 	if !ok {
 		t.Fatal("new window should start calibrating from the reset reading")

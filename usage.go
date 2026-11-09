@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,8 @@ type usageEvent struct {
 }
 
 type quotaSample struct {
+	Seq           uint64
+	Account       string
 	At            time.Time
 	Keepalive     bool
 	Failed        bool
@@ -51,6 +54,9 @@ type quotaSample struct {
 }
 
 type budgetSnapshot struct {
+	AccountKey      string
+	GuardMode       string
+	QuotaSource     string
 	WindowMin       int
 	ReservePercent  int
 	Budget          int64
@@ -77,24 +83,9 @@ type budgetSnapshot struct {
 }
 
 var (
-	usageEvents     []usageEvent
-	observedBudget  int64
-	limitHitUntil   time.Time
 	keepaliveActive int
 	currentPingID   string
-	fiveHourUtil    float64
-	fiveHourUtilOK  bool
-	fiveHourStatus  string
-	lastCalibUtil   float64
-	lastCalibOK     bool
-	unitsPerUtil    float64 // weighted units that move utilization by 1.0 (100%)
-	quotaSamples    []quotaSample
-	fiveHourReset   time.Time
-	sevenDayUtil    float64
-	sevenDayUtilOK  bool
-	sevenDayStatus  string
-	sevenDayReset   time.Time
-	quotaProbeUsed  bool // one chat probe after both chat+keepalive stopped with no Reset time
+	quotaSampleSeq  uint64
 )
 
 func isKeepaliveRequest(headers http.Header) bool {
@@ -294,24 +285,33 @@ func parseFiveHourUtilization(headers http.Header) (util float64, status string,
 	return sample.Util5h, sample.Status5h, sample.HeaderOK
 }
 
-func appendQuotaSampleLocked(sample quotaSample) {
+func appendQuotaSampleLocked(l *accountLedger, sample quotaSample) {
 	if !sample.HeaderOK && !sample.Failed && sample.Units <= 0 {
 		return
 	}
-	quotaSamples = append(quotaSamples, sample)
-	if extra := len(quotaSamples) - maxQuotaSamples; extra > 0 {
-		quotaSamples = append([]quotaSample(nil), quotaSamples[extra:]...)
+	quotaSampleSeq++
+	sample.Seq = quotaSampleSeq
+	sample.Account = l.displayLabel()
+	l.quotaSamples = append(l.quotaSamples, sample)
+	if extra := len(l.quotaSamples) - maxQuotaSamples; extra > 0 {
+		l.quotaSamples = append([]quotaSample(nil), l.quotaSamples[extra:]...)
 	}
 }
 
+// listQuotaSamples merges every account's recent samples, newest first.
 func listQuotaSamples() []quotaSample {
 	mu.Lock()
 	defer mu.Unlock()
-	out := make([]quotaSample, len(quotaSamples))
-	for i := range quotaSamples {
-		out[len(quotaSamples)-1-i] = quotaSamples[i]
+	var all []quotaSample
+	for _, l := range ledgers {
+		all = append(all, l.quotaSamples...)
 	}
-	return out
+	// Seq, not At: timestamps can tie on coarse clocks (Windows).
+	sort.Slice(all, func(i, j int) bool { return all[i].Seq > all[j].Seq })
+	if len(all) > maxQuotaSamples {
+		all = all[:maxQuotaSamples]
+	}
+	return all
 }
 
 func estimatePingUnits(item session) int64 {
@@ -332,12 +332,12 @@ func estimatePingUnits(item session) int64 {
 	return est
 }
 
+// recordUsage attributes one upstream result to the account CPA actually
+// used (rec.AuthID / rec.AuthIndex). Every account keeps its own window,
+// calibration and cool-down, so one exhausted account never trips another.
 func recordUsage(rec pluginapi.UsageRecord) {
 	if !isClaudeUpstream(rec.Provider, rec.Model) && !isClaudeUpstream("", rec.Model) {
 		return
-	}
-	if rec.Failed {
-		noteUsageFailure(rec)
 	}
 	now := rec.RequestedAt
 	if now.IsZero() {
@@ -350,60 +350,66 @@ func recordUsage(rec pluginapi.UsageRecord) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	l := ledgerForRecordLocked(rec, now)
+	if rec.Failed {
+		noteUsageFailureLocked(l, rec, time.Now())
+	}
 	keep := keepaliveActive > 0
 	sample.Keepalive = keep
-	appendQuotaSampleLocked(sample)
+	appendQuotaSampleLocked(l, sample)
 	if sample.HeaderOK {
-		if fiveHourUtilOK && sample.Util5h+0.05 < fiveHourUtil {
+		if l.fiveHourUtilOK && sample.Util5h+0.05 < l.fiveHourUtil {
 			// Window rolled over; previous units-per-percent no longer applies.
-			unitsPerUtil = 0
-			lastCalibOK = false
-			lastCalibUtil = 0
+			l.unitsPerUtil = 0
+			l.lastCalibOK = false
+			l.lastCalibUtil = 0
 		}
-		if units > 0 && !rec.Failed && !keep && lastCalibOK && sample.Util5h > lastCalibUtil {
-			delta := sample.Util5h - lastCalibUtil
+		if units > 0 && !rec.Failed && !keep && l.lastCalibOK && sample.Util5h > l.lastCalibUtil {
+			delta := sample.Util5h - l.lastCalibUtil
 			if delta >= 0.005 {
 				calib := float64(units) / delta
-				if unitsPerUtil <= 0 {
-					unitsPerUtil = calib
+				if l.unitsPerUtil <= 0 {
+					l.unitsPerUtil = calib
 				} else {
-					unitsPerUtil = unitsPerUtil*0.65 + calib*0.35
+					l.unitsPerUtil = l.unitsPerUtil*0.65 + calib*0.35
 				}
 			}
 		}
-		fiveHourUtil = sample.Util5h
-		fiveHourStatus = sample.Status5h
-		fiveHourUtilOK = true
-		lastCalibUtil = sample.Util5h
-		lastCalibOK = true
+		l.fiveHourUtil = sample.Util5h
+		l.fiveHourStatus = sample.Status5h
+		l.fiveHourUtilOK = true
+		l.quotaSource = quotaSourceHeader
+		l.quotaAt = now
+		l.lastCalibUtil = sample.Util5h
+		l.lastCalibOK = true
 		if !sample.Reset5h.IsZero() {
-			fiveHourReset = sample.Reset5h
+			l.fiveHourReset = sample.Reset5h
 		}
-		blockAt := float64(stopPercentFromReserve(cfg.ReservePercent)) / 100
+		blockAt := float64(resolvedAccountSettingsLocked(l.Key).StopPercent) / 100
 		if sample.Util5h < blockAt {
-			quotaProbeUsed = false
+			l.quotaProbeUsed = false
 		}
 		if sample.Status5h == "rejected" || sample.Util5h >= 0.995 {
 			until := now.Add(20 * time.Minute)
-			if limitHitUntil.Before(until) {
-				limitHitUntil = until
+			if l.limitHitUntil.Before(until) {
+				l.limitHitUntil = until
 			}
 		}
 	}
 	if sample.Header7dOK {
-		sevenDayUtil = sample.Util7d
-		sevenDayStatus = sample.Status7d
-		sevenDayUtilOK = true
+		l.sevenDayUtil = sample.Util7d
+		l.sevenDayStatus = sample.Status7d
+		l.sevenDayUtilOK = true
 		if !sample.Reset7d.IsZero() {
-			sevenDayReset = sample.Reset7d
+			l.sevenDayReset = sample.Reset7d
 		}
 	}
 	if units <= 0 && !rec.Failed {
 		return
 	}
 	if units > 0 {
-		usageEvents = append(usageEvents, usageEvent{At: now, Units: units, Keepalive: keep})
-		trimUsageLocked(now)
+		l.usageEvents = append(l.usageEvents, usageEvent{At: now, Units: units, Keepalive: keep})
+		trimUsageLocked(l, now)
 	}
 	if rec.Failed {
 		return
@@ -418,9 +424,12 @@ func recordUsage(rec pluginapi.UsageRecord) {
 		}
 		return
 	}
-	limitHitUntil = time.Time{}
+	l.limitHitUntil = time.Time{}
 	for _, item := range sessions {
 		if item == nil || !strings.EqualFold(item.Model, rec.Model) {
+			continue
+		}
+		if item.AuthID != "" && l.AuthID != "" && item.AuthID != l.AuthID {
 			continue
 		}
 		if now.Sub(item.LastSeen) <= 2*time.Minute {
@@ -429,66 +438,75 @@ func recordUsage(rec pluginapi.UsageRecord) {
 	}
 }
 
-func expireFiveHourLocked(now time.Time) {
-	if fiveHourReset.IsZero() || now.Before(fiveHourReset) {
+func expireFiveHourLocked(l *accountLedger, now time.Time) {
+	if l.fiveHourReset.IsZero() || now.Before(l.fiveHourReset) {
 		return
 	}
-	fiveHourUtil = 0
-	fiveHourUtilOK = false
-	fiveHourStatus = ""
-	fiveHourReset = time.Time{}
-	unitsPerUtil = 0
-	lastCalibOK = false
-	lastCalibUtil = 0
-	quotaProbeUsed = false
+	l.fiveHourUtil = 0
+	l.fiveHourUtilOK = false
+	l.fiveHourStatus = ""
+	l.fiveHourReset = time.Time{}
+	l.unitsPerUtil = 0
+	l.lastCalibOK = false
+	l.lastCalibUtil = 0
+	l.quotaProbeUsed = false
 }
 
-func expireSevenDayLocked(now time.Time) {
-	if sevenDayReset.IsZero() || now.Before(sevenDayReset) {
+func expireSevenDayLocked(l *accountLedger, now time.Time) {
+	if l.sevenDayReset.IsZero() || now.Before(l.sevenDayReset) {
 		return
 	}
-	sevenDayUtil = 0
-	sevenDayUtilOK = false
-	sevenDayStatus = ""
-	sevenDayReset = time.Time{}
+	l.sevenDayUtil = 0
+	l.sevenDayUtilOK = false
+	l.sevenDayStatus = ""
+	l.sevenDayReset = time.Time{}
 }
 
-// shouldBlockChat is local: it never contacts Anthropic. Only the actual
-// 5h utilization (or local unit cap when headers are missing) trips it —
-// a cache-miss rewrite is not used to predict the next turn. Compact is
-// allowed through. If chat and keepalive are both paused and no Reset
-// time is known, one chat probe is allowed so the window cannot deadlock.
+// shouldBlockChat checks the unowned ledger; kept for callers that do not
+// know the selected account yet.
 func shouldBlockChat(now time.Time, model string, headers http.Header, body []byte) bool {
+	return shouldBlockChatForAccount(now, unownedAccountKey, model, headers, body)
+}
+
+// shouldBlockChatForAccount is local: it never contacts Anthropic. Only the
+// account's actual 5h utilization (or local unit cap when headers are
+// missing) trips it. Compact is allowed through. If chat and keepalive are
+// both paused and no Reset time is known, one chat probe is allowed so the
+// window cannot deadlock. An account nobody has seen fails open.
+func shouldBlockChatForAccount(now time.Time, key, model string, headers http.Header, body []byte) bool {
 	if isCompactRequest(headers, body) {
 		return false
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	snap := currentBudgetLocked(now)
+	l := ledgers[key]
+	if l == nil {
+		return false
+	}
+	snap := currentBudgetLocked(l, now)
 	if !snap.GuardChat {
-		quotaProbeUsed = false
+		l.quotaProbeUsed = false
 		return false
 	}
-	over := snap.ChatOverLimit
-	if !over {
-		quotaProbeUsed = false
+	if !snap.ChatOverLimit {
+		l.quotaProbeUsed = false
 		return false
 	}
-	if shouldAllowQuotaProbeLocked(snap) {
-		quotaProbeUsed = true
+	if shouldAllowQuotaProbeLocked(l, snap) {
+		l.quotaProbeUsed = true
 		return false
 	}
 	return true
 }
 
-func shouldAllowQuotaProbeLocked(snap budgetSnapshot) bool {
-	if quotaProbeUsed || !snap.ChatOverLimit || !snap.KeepalivePaused {
+func shouldAllowQuotaProbeLocked(l *accountLedger, snap budgetSnapshot) bool {
+	if l.quotaProbeUsed || !snap.ChatOverLimit || !snap.KeepalivePaused {
 		return false
 	}
-	return fiveHourReset.IsZero()
+	return l.fiveHourReset.IsZero()
 }
 
-func noteUsageFailure(rec pluginapi.UsageRecord) {
+func noteUsageFailureLocked(l *accountLedger, rec pluginapi.UsageRecord, now time.Time) {
 	body := strings.ToLower(rec.Failure.Body)
 	status := rec.Failure.StatusCode
 	sessionHit := status == 429 || strings.Contains(body, "session limit") || strings.Contains(body, "rate_limit")
@@ -496,34 +514,31 @@ func noteUsageFailure(rec pluginapi.UsageRecord) {
 	if !sessionHit && !weeklyHit {
 		return
 	}
-	now := time.Now()
-	mu.Lock()
-	defer mu.Unlock()
-	trimUsageLocked(now)
-	chat, keep := sumUsageLocked()
+	trimUsageLocked(l, now)
+	chat, keep := sumUsageLocked(l)
 	total := chat + keep
-	if sessionHit && !weeklyHit && total > 0 && (observedBudget == 0 || total > observedBudget) {
-		observedBudget = total
+	if sessionHit && !weeklyHit && total > 0 && (l.observedBudget == 0 || total > l.observedBudget) {
+		l.observedBudget = total
 	}
 	backoff := 20 * time.Minute
 	if weeklyHit {
 		backoff = 2 * time.Hour
 	}
 	until := now.Add(backoff)
-	if limitHitUntil.Before(until) {
-		limitHitUntil = until
+	if l.limitHitUntil.Before(until) {
+		l.limitHitUntil = until
 	}
 }
 
-func trimUsageLocked(now time.Time) {
+func trimUsageLocked(l *accountLedger, now time.Time) {
 	window := windowDurationLocked()
 	cut := now.Add(-window)
 	i := 0
-	for i < len(usageEvents) && usageEvents[i].At.Before(cut) {
+	for i < len(l.usageEvents) && l.usageEvents[i].At.Before(cut) {
 		i++
 	}
 	if i > 0 {
-		usageEvents = append([]usageEvent(nil), usageEvents[i:]...)
+		l.usageEvents = append([]usageEvent(nil), l.usageEvents[i:]...)
 	}
 }
 
@@ -535,8 +550,8 @@ func windowDurationLocked() time.Duration {
 	return time.Duration(min) * time.Minute
 }
 
-func sumUsageLocked() (chat, keepalive int64) {
-	for _, ev := range usageEvents {
+func sumUsageLocked(l *accountLedger) (chat, keepalive int64) {
+	for _, ev := range l.usageEvents {
 		if ev.Keepalive {
 			keepalive += ev.Units
 			continue
@@ -546,62 +561,75 @@ func sumUsageLocked() (chat, keepalive int64) {
 	return chat, keepalive
 }
 
+// currentBudget reports the unowned ledger under the default settings. The
+// per-account view is accountBudget.
 func currentBudget(now time.Time) budgetSnapshot {
-	mu.Lock()
-	defer mu.Unlock()
-	return currentBudgetLocked(now)
+	return accountBudget(unownedAccountKey, now)
 }
 
-func currentBudgetLocked(now time.Time) budgetSnapshot {
-	expireFiveHourLocked(now)
-	expireSevenDayLocked(now)
-	trimUsageLocked(now)
-	chat, keep := sumUsageLocked()
-	reserve := cfg.ReservePercent
-	if reserve <= 0 {
-		reserve = defaultReservePct
+// accountBudget reports one account. An account that has never been seen
+// gets a fresh ledger view, which fails open.
+func accountBudget(key string, now time.Time) budgetSnapshot {
+	mu.Lock()
+	defer mu.Unlock()
+	l := ledgers[key]
+	if l == nil {
+		l = &accountLedger{Key: key}
 	}
+	return currentBudgetLocked(l, now)
+}
+
+func currentBudgetLocked(l *accountLedger, now time.Time) budgetSnapshot {
+	expireFiveHourLocked(l, now)
+	expireSevenDayLocked(l, now)
+	trimUsageLocked(l, now)
+	chat, keep := sumUsageLocked(l)
+	setting := resolvedAccountSettingsLocked(l.Key)
+	reserve := 100 - setting.StopPercent
 	windowMin := cfg.WindowMinutes
 	if windowMin <= 0 {
 		windowMin = defaultWindowMin
 	}
 	budget := cfg.FiveHourBudget
 	observed := false
-	if budget <= 0 && observedBudget > 0 {
-		budget = observedBudget
+	if budget <= 0 && l.observedBudget > 0 {
+		budget = l.observedBudget
 		observed = true
 	}
 	snap := budgetSnapshot{
+		AccountKey:     l.Key,
 		WindowMin:      windowMin,
 		ReservePercent: reserve,
 		Budget:         budget,
 		ObservedBudget: observed,
 		ChatUnits:      chat,
 		KeepaliveUnits: keep,
-		GuardChat:      cfg.guardChat(),
-		LimitHitUntil:  limitHitUntil,
-		ResetAt:        fiveHourReset,
-		Reset7d:        sevenDayReset,
-		BlockAtPercent: 100 - reserve,
+		GuardChat:      setting.GuardMode != guardModeOff,
+		GuardMode:      setting.GuardMode,
+		LimitHitUntil:  l.limitHitUntil,
+		ResetAt:        l.fiveHourReset,
+		Reset7d:        l.sevenDayReset,
+		BlockAtPercent: setting.StopPercent,
+		QuotaSource:    l.quotaSource,
 	}
-	if sevenDayUtilOK {
+	if l.sevenDayUtilOK {
 		snap.Used7dKnown = true
-		snap.Used7dPercent = sevenDayUtil * 100
-		snap.Status7d = sevenDayStatus
+		snap.Used7dPercent = l.sevenDayUtil * 100
+		snap.Status7d = l.sevenDayStatus
 	}
 	blockAt := float64(snap.BlockAtPercent) / 100
-	if fiveHourUtilOK {
+	if l.fiveHourUtilOK {
 		snap.UsedKnown = true
-		snap.UsedPercent = fiveHourUtil * 100
-		if snap.GuardChat && fiveHourUtil >= blockAt {
+		snap.UsedPercent = l.fiveHourUtil * 100
+		if snap.GuardChat && l.fiveHourUtil >= blockAt {
 			snap.ChatOverLimit = true
 		}
-		if fiveHourStatus == "rejected" || fiveHourUtil >= 0.995 {
+		if l.fiveHourStatus == "rejected" || l.fiveHourUtil >= 0.995 {
 			snap.KeepalivePaused = true
 			snap.PauseReason = "5 小时额度已经用尽，保活也先停，等窗口回落"
 		}
 	}
-	if !limitHitUntil.IsZero() && now.Before(limitHitUntil) && (fiveHourStatus == "rejected" || !fiveHourUtilOK) {
+	if !l.limitHitUntil.IsZero() && now.Before(l.limitHitUntil) && (l.fiveHourStatus == "rejected" || !l.fiveHourUtilOK) {
 		snap.KeepalivePaused = true
 		if snap.PauseReason == "" {
 			snap.PauseReason = "刚撞到用量上限，保活先停，等窗口回落"
@@ -611,7 +639,7 @@ func currentBudgetLocked(now time.Time) budgetSnapshot {
 	if interval <= 0 {
 		interval = 50 * time.Minute
 	}
-	floor := keepaliveFloorLocked(now, interval, windowMin)
+	floor := keepaliveFloorLocked(l.Key, now, interval, windowMin)
 	if budget > 0 {
 		snap.KeepaliveCap = budget * int64(reserve) / 100
 		if snap.KeepaliveCap < floor {
@@ -640,7 +668,10 @@ func currentBudgetLocked(now time.Time) budgetSnapshot {
 	return snap
 }
 
-func keepaliveFloorLocked(now time.Time, interval time.Duration, windowMin int) int64 {
+// keepaliveFloorLocked sums the expected ping cost of the account's checked
+// sessions. Sessions whose owner is not known yet count toward the unowned
+// ledger only.
+func keepaliveFloorLocked(key string, now time.Time, interval time.Duration, windowMin int) int64 {
 	if interval <= 0 {
 		return 0
 	}
@@ -651,6 +682,9 @@ func keepaliveFloorLocked(now time.Time, interval time.Duration, windowMin int) 
 	var floor int64
 	for _, item := range sessions {
 		if item == nil || !item.Enabled || item.PingExpensive {
+			continue
+		}
+		if sessionAccountKey(item) != key {
 			continue
 		}
 		floor += estimatePingUnits(*item) * pings
@@ -679,8 +713,15 @@ func pickDueWithinBudget(due []session, remain int64) []session {
 }
 
 func chatGuardResponse() pluginapi.RequestInterceptResponse {
+	return chatGuardResponseFor(unownedAccountKey)
+}
+
+func chatGuardResponseFor(key string) pluginapi.RequestInterceptResponse {
 	mu.Lock()
-	reset := fiveHourReset
+	var reset time.Time
+	if l := ledgers[key]; l != nil {
+		reset = l.fiveHourReset
+	}
 	mu.Unlock()
 	msg := "CPA 对话已停在停线，等到 5 小时额度刷新或用量掉回停线以下。/compact 不受影响。"
 	if !reset.IsZero() {
