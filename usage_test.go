@@ -529,16 +529,16 @@ func TestParseReservePercent(t *testing.T) {
 func TestRenderStatusHTMLIncludesBudget(t *testing.T) {
 	resetSessionsForTest()
 	html := renderStatusHTML()
-	if !strings.Contains(html, "5 小时已用") {
-		t.Fatalf("missing budget panel: %s", html)
+	if !strings.Contains(html, "默认设置") {
+		t.Fatalf("missing defaults panel: %s", html)
 	}
-	if !strings.Contains(html, "额度记录") {
+	if !strings.Contains(html, "额度与缓存记录") {
 		t.Fatal("missing quota log section")
 	}
 	if !strings.Contains(html, pluginVersion) {
 		t.Fatal("missing plugin version")
 	}
-	if !strings.Contains(html, "CPA 对话停在 95%") {
+	if !strings.Contains(html, `id="cck-def-stop" name="stop" type="number" min="60" max="99" value="95"`) {
 		t.Fatalf("default should stop chat at 95%%: %s", html)
 	}
 	if !strings.Contains(html, `data-stop`) || !strings.Contains(html, `name="stop"`) {
@@ -561,7 +561,7 @@ func TestStatusShowsFiveHourReset(t *testing.T) {
 	if !strings.Contains(html, "刷新") {
 		t.Fatalf("missing reset on 5h card: %s", html)
 	}
-	if !strings.Contains(html, "对话已限流") {
+	if !strings.Contains(html, "到线") || !strings.Contains(html, "拦截到刷新") {
 		t.Fatalf("should show sticky block: %s", html)
 	}
 	if strings.Contains(html, "下一发会放行") {
@@ -586,8 +586,8 @@ func TestStatusShowsSevenDayUsage(t *testing.T) {
 		},
 	})
 	html := renderStatusHTML()
-	if !strings.Contains(html, "7 天已用") {
-		t.Fatalf("missing 7d card: %s", html)
+	if !strings.Contains(html, "7 天用量 54%") {
+		t.Fatalf("missing 7d meter: %s", html)
 	}
 	if !strings.Contains(html, "54%") {
 		t.Fatalf("missing 7d percent: %s", html)
@@ -651,8 +651,8 @@ func TestQuotaSectionRendersBelowSessions(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("主对话", "sys"))
 	html := renderStatusHTML()
-	sess := strings.Index(html, `class="list"`)
-	quota := strings.Index(html, "额度记录")
+	sess := strings.Index(html, `class="rows"`)
+	quota := strings.Index(html, "额度与缓存记录")
 	if sess < 0 || quota < 0 || quota < sess {
 		t.Fatalf("quota should sit below sessions: sess=%d quota=%d", sess, quota)
 	}
@@ -679,7 +679,7 @@ func TestQuotaLogShowsRawFiveHourHeaders(t *testing.T) {
 	if !strings.Contains(html, "37.0%") && !strings.Contains(html, "37%") {
 		t.Fatalf("missing parsed 5h percent: %s", html)
 	}
-	if !strings.Contains(html, "7 天已用") || !strings.Contains(html, "12%") {
+	if !strings.Contains(html, "7 天用量 12%") {
 		t.Fatalf("top card should show weekly usage: %s", html)
 	}
 	got := listQuotaSamples()
@@ -816,7 +816,7 @@ func TestGuardChatOffAllowsPastStopLine(t *testing.T) {
 		t.Fatal("guard off must not local-429 even at 98%")
 	}
 	html := renderStatusHTML()
-	if !strings.Contains(html, "未拦对话") {
+	if !strings.Contains(html, `<input type="radio" name="guard" value="off" checked>`) {
 		t.Fatalf("status should show guard off: %s", html)
 	}
 }

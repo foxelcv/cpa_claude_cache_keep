@@ -30,6 +30,8 @@ type session struct {
 	LastPingCacheRead  int64
 	LastPingCacheWrite int64
 	PingMissStreak     int
+	PingHits           int
+	PingMisses         int
 	PingExpensive      bool
 	Info               bodyInfo
 }

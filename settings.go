@@ -181,6 +181,32 @@ func setAccountSettings(key string, patch accountSettingsPatch) resolvedAccountS
 	return out
 }
 
+// clearAccountSettings drops an account's overrides so it inherits the
+// defaults again.
+func clearAccountSettings(key string) resolvedAccountSettings {
+	mu.Lock()
+	delete(settingsState.Accounts, key)
+	out := resolvedAccountSettingsLocked(key)
+	mu.Unlock()
+	writePersistedSettings()
+	return out
+}
+
+// setDefaultSettings patches the defaults block every account inherits.
+func setDefaultSettings(patch accountSettingsPatch) {
+	mu.Lock()
+	settingsState.Defaults = applySettingsPatch(settingsState.Defaults, patch)
+	if patch.StopPercent != nil {
+		cfg.ReservePercent = 100 - clampStopPercent(*patch.StopPercent)
+	}
+	if patch.GuardMode != nil {
+		on := settingsState.Defaults.GuardMode != guardModeOff
+		cfg.GuardChat = &on
+	}
+	mu.Unlock()
+	writePersistedSettings()
+}
+
 func resetSettingsStateForTest() {
 	mu.Lock()
 	settingsState = persistedSettingsV2{}

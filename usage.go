@@ -141,11 +141,17 @@ func expensiveCacheWrite(read, write int64) bool {
 func applyKeepaliveCacheResult(item *session, read, write int64) {
 	item.LastPingCacheRead, item.LastPingCacheWrite = read, write
 	if expensiveCacheWrite(read, write) {
+		item.PingMisses++
 		item.PingMissStreak++
 		if item.PingMissStreak >= 2 {
 			item.PingExpensive = true
 		}
 		return
+	}
+	if read > 0 {
+		item.PingHits++
+		// The first hit after an account switch means the cache is rebuilt.
+		item.CacheRebuildAt = time.Time{}
 	}
 	item.PingMissStreak = 0
 	item.PingExpensive = false

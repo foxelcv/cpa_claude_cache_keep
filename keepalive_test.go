@@ -121,7 +121,7 @@ func TestSessionDue(t *testing.T) {
 func TestRenderStatusHTMLEmptyAndArmed(t *testing.T) {
 	resetSessionsForTest()
 	empty := renderStatusHTML()
-	if !strings.Contains(empty, "等待对话") {
+	if !strings.Contains(empty, "还没有") {
 		t.Fatalf("empty page missing status: %s", empty)
 	}
 
@@ -131,7 +131,7 @@ func TestRenderStatusHTMLEmptyAndArmed(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 
 	html := renderStatusHTML()
-	if !strings.Contains(html, "未开保活") {
+	if !strings.Contains(html, "未开启") || !strings.Contains(html, `aria-checked="false"`) {
 		t.Fatalf("new sessions should start unchecked: %s", html)
 	}
 	items := listSessions()
@@ -145,8 +145,8 @@ func TestRenderStatusHTMLEmptyAndArmed(t *testing.T) {
 		setSessionEnabled(item.ID, true)
 	}
 	html = renderStatusHTML()
-	if !strings.Contains(html, "已记录，等待保活") {
-		t.Fatalf("armed page missing status: %s", html)
+	if !strings.Contains(html, `data-on="1"`) {
+		t.Fatalf("armed page missing enabled rows: %s", html)
 	}
 	if !strings.Contains(html, "写一篇论文大纲") {
 		t.Fatal("missing first session label")
@@ -157,13 +157,13 @@ func TestRenderStatusHTMLEmptyAndArmed(t *testing.T) {
 	if !strings.Contains(html, "claude-opus-5") || !strings.Contains(html, "claude-sonnet-5") {
 		t.Fatal("missing models")
 	}
-	if !strings.Contains(html, "1h") {
+	if !strings.Contains(html, "TTL 1h") {
 		t.Fatal("missing ttl")
 	}
-	if !strings.Contains(html, "下次保活") {
+	if !strings.Contains(html, "保活时间") {
 		t.Fatal("missing per-session next ping")
 	}
-	if !strings.Contains(html, "立刻保活") || !strings.Contains(html, "?ping=") {
+	if !strings.Contains(html, "立即保活") || !strings.Contains(html, `data-act="ping"`) {
 		t.Fatal("missing per-session manual ping")
 	}
 	if strings.Contains(html, `http-equiv="refresh"`) {
@@ -176,7 +176,7 @@ func TestRenderStatusHTMLEmptyAndArmed(t *testing.T) {
 	setSessionEnabled(items[0].ID, false)
 	setSessionEnabled(items[1].ID, false)
 	paused := renderStatusHTML()
-	if !strings.Contains(paused, "未开保活") {
+	if strings.Contains(paused, `data-on="1"`) || !strings.Contains(paused, "未开启") {
 		t.Fatalf("paused page missing status: %s", paused)
 	}
 }

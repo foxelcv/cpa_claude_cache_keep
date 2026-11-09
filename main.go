@@ -379,8 +379,16 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		_ = hostLog(fmt.Sprintf("claude-cache-keepalive bulk toggle: %d sessions", n))
 		redirect = true
 	}
+	if patch, any := parseDefaultsPatch(req.Query); any {
+		setDefaultSettings(patch)
+		go syncRoutingPolicies(time.Now())
+		redirect = true
+	}
 	if key, ok := knownAccountKey(queryGet(req.Query, "account")); ok {
-		if patch, any := parseAccountPatch(req.Query); any {
+		if queryGet(req.Query, "acc_reset") == "1" {
+			clearAccountSettings(key)
+			go syncRoutingPolicies(time.Now())
+		} else if patch, any := parseAccountPatch(req.Query); any {
 			setAccountSettings(key, patch)
 			go syncRoutingPolicies(time.Now())
 		}
@@ -411,9 +419,17 @@ func knownAccountKey(raw string) (string, bool) {
 		return "", false
 	}
 	mu.Lock()
-	_, ok := ledgers[key]
-	mu.Unlock()
-	return key, ok
+	defer mu.Unlock()
+	if _, ok := ledgers[key]; ok {
+		return key, true
+	}
+	// The page also lists accounts seen only as session owners.
+	for _, item := range sessions {
+		if item.AuthID == key {
+			return key, true
+		}
+	}
+	return key, false
 }
 
 func parseAccountPatch(query map[string][]string) (accountSettingsPatch, bool) {
@@ -438,6 +454,20 @@ func parseAccountPatch(query map[string][]string) (accountSettingsPatch, bool) {
 		found = true
 	}
 	return patch, found
+}
+
+// parseDefaultsPatch reads def_stop / def_guard / def_auto.
+func parseDefaultsPatch(query map[string][]string) (accountSettingsPatch, bool) {
+	renamed := map[string][]string{}
+	for _, k := range []string{"stop", "guard", "auto"} {
+		if v, ok := query["def_"+k]; ok {
+			renamed["acc_"+k] = v
+		}
+	}
+	if len(renamed) == 0 {
+		return accountSettingsPatch{}, false
+	}
+	return parseAccountPatch(renamed)
 }
 
 func queryGet(query map[string][]string, key string) string {
