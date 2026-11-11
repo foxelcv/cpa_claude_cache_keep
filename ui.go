@@ -533,6 +533,8 @@ func buildSessionView(item session, now time.Time, interval time.Duration, label
 		sv.HitText, sv.HitClass = "—", "b-muted"
 	}
 	switch {
+	case !item.Enabled && !item.CompactOffAt.IsZero():
+		sv.NextState = "压缩后已自动关闭"
 	case !item.Enabled:
 		sv.NextState = "未开启"
 	case item.PingExpensive:

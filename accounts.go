@@ -202,6 +202,7 @@ func setAccountSessionsEnabled(key string, on bool) int {
 			continue
 		}
 		item.Enabled = on
+		item.CompactOffAt = time.Time{}
 		n++
 	}
 	return n

@@ -219,6 +219,21 @@ func looksLikeCompact(text string) bool {
 	return strings.Contains(t, "<summary>") && strings.Contains(t, "continue")
 }
 
+// compactMark identifies the compact summary a post-compact chat starts
+// from, or "" when the chat is not a compact continuation. A new mark on a
+// known session means a fresh compaction happened.
+func compactMark(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	prompt := firstUserPrompt(body)
+	if !looksLikeCompact(prompt) && !looksLikeCompact(firstUserText(body)) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(prompt)))
+	return hex.EncodeToString(sum[:8])
+}
+
 func lastUserText(body []byte) string {
 	var found string
 	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {

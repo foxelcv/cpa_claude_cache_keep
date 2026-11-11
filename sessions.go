@@ -34,6 +34,7 @@ type session struct {
 	PingHits           int
 	PingMisses         int
 	PingExpensive      bool
+	CompactOffAt       time.Time
 	Info               bodyInfo
 }
 
@@ -58,6 +59,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	info := inspectBody(body)
 	label := sessionLabel(body)
 	compact := looksLikeCompact(firstUserText(body))
+	mark := compactMark(body)
 	sid := claudeSessionID(headers, body)
 	contentID := contentSessionKey(model, body)
 	flush := false
@@ -80,6 +82,15 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	if existing, ok := sessions[id]; ok {
 		if !existing.CustomLabel && !(compact && strings.TrimSpace(existing.Label) != "") {
 			existing.Label = label
+		}
+		if mark != "" && mark != compactMark(existing.Body) {
+			// A fresh /compact (or auto-compact): the old prefix cache is
+			// gone and the chat may sit idle for hours, so stop keepalive.
+			// Later turns carry the same summary and leave a manual re-enable alone.
+			if existing.Enabled {
+				existing.Enabled = false
+				existing.CompactOffAt = now
+			}
 		}
 		existing.Model = model
 		existing.SourceFormat = sourceFormat
@@ -164,6 +175,7 @@ func rekeySessionLocked(item *session, newID string) {
 		}
 		if item.Enabled {
 			dest.Enabled = true
+			dest.CompactOffAt = time.Time{}
 		}
 		if dest.LastPingAt.Before(item.LastPingAt) {
 			dest.LastPingAt = item.LastPingAt
@@ -191,6 +203,7 @@ func setSessionEnabled(id string, enabled bool) bool {
 		return false
 	}
 	item.Enabled = enabled
+	item.CompactOffAt = time.Time{}
 	if enabled {
 		item.LastPingError = ""
 	}

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3 (2026-11-11)
+
+- Keepalive now turns itself off when a session is compacted (`/compact` or auto-compact). The first turn that continues from a new compact summary switches that session's keepalive off and the status page shows "压缩后已自动关闭". Later turns on the same summary leave it alone, so turning keepalive back on after a compact sticks until the next compaction. A session first seen after its compaction (for example after a CPA restart) is not touched.
+
 ## 0.9.2 (2026-11-11)
 
 - Fix: session titles were lost on every CPA restart. Claude Code names a session only once, at its start, so long-running sessions that kept going after a restart never got a title back. Claude Code's title and your own name for a session are now saved to `claude-cache-keepalive.titles.json` next to the settings file (at most 500 sessions, dropped after 30 days unseen) and restored when the session shows up again.
