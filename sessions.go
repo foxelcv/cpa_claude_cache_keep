@@ -363,6 +363,7 @@ func resetSessionsForTest() {
 	ledgers = map[string]*accountLedger{}
 	hostCaps = hostCapabilities{}
 	lastPushedPolicy = map[string]routingPolicy{}
+	lastLabelRefresh = time.Time{}
 	hostCall = callHost
 	keepaliveInFlight = map[string]int{}
 	pingInFlight = map[string]bool{}

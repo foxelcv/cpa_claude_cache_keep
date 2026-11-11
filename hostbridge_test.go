@@ -112,6 +112,57 @@ func TestRefreshHostStateSeedsAccountsAndProbes(t *testing.T) {
 	}
 }
 
+func TestLateEnabledCredentialGetsLabel(t *testing.T) {
+	resetSessionsForTest()
+	t.Cleanup(resetSessionsForTest)
+	f := &fakeHost{files: []hostAuthFile{
+		{ID: "auth-a", AuthIndex: "1", Provider: "claude", Email: "a@x"},
+		{ID: "auth-b", AuthIndex: "2", Provider: "claude", Email: "b@x", Disabled: true},
+		{ID: "auth-c", AuthIndex: "3", Provider: "claude", Email: "c@x", Disabled: true},
+	}}
+	installFakeHost(t, f)
+	refreshHostState(time.Now())
+	// auth-b is enabled later and starts serving; the startup scan skipped it.
+	f.mu.Lock()
+	f.files[1].Disabled = false
+	f.mu.Unlock()
+	recordUsage(usageFor("auth-b", "2", "0.10"))
+	mu.Lock()
+	before := ledgers["auth-b"].displayLabel()
+	mu.Unlock()
+	if before != "#2" {
+		t.Fatalf("precondition: label=%q", before)
+	}
+	now := time.Now()
+	refreshMissingLabels(now)
+	mu.Lock()
+	got := ledgers["auth-b"].displayLabel()
+	_, ghost := ledgers["auth-c"]
+	mu.Unlock()
+	if got != "b@x" {
+		t.Fatalf("late-enabled label=%q", got)
+	}
+	if ghost {
+		t.Fatal("a disabled credential with no traffic must not get a card")
+	}
+	// Rate limited: a second missing label within the window waits.
+	recordUsage(usageFor("auth-c", "3", "0.10"))
+	refreshMissingLabels(now.Add(5 * time.Second))
+	mu.Lock()
+	early := ledgers["auth-c"].Label
+	mu.Unlock()
+	if early != "" {
+		t.Fatalf("refresh must be rate limited, label=%q", early)
+	}
+	refreshMissingLabels(now.Add(labelRefreshEvery + time.Second))
+	mu.Lock()
+	late := ledgers["auth-c"].Label
+	mu.Unlock()
+	if late != "c@x" {
+		t.Fatalf("disabled credential that served traffic label=%q", late)
+	}
+}
+
 func TestRefreshHostStateOldHostDisablesFeatures(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)

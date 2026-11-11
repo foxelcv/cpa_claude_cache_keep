@@ -159,7 +159,23 @@ func methodPresent(method string) bool {
 	return err == nil || !isUnsupportedHostMethod(err)
 }
 
+// listClaudeAuths returns the enabled Claude credentials.
 func listClaudeAuths() ([]hostAuthFile, error) {
+	all, err := listAllClaudeAuths()
+	if err != nil {
+		return nil, err
+	}
+	out := all[:0]
+	for _, f := range all {
+		if !f.Disabled {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// listAllClaudeAuths returns every Claude credential, disabled ones too.
+func listAllClaudeAuths() ([]hostAuthFile, error) {
 	raw, err := hostCall(methodHostAuthList, map[string]any{})
 	if err != nil {
 		return nil, err
@@ -176,12 +192,59 @@ func listClaudeAuths() ([]hostAuthFile, error) {
 		if p == "" {
 			p = strings.ToLower(strings.TrimSpace(f.Type))
 		}
-		if p != "claude" || f.Disabled {
+		if p != "claude" {
 			continue
 		}
 		out = append(out, f)
 	}
 	return out, nil
+}
+
+const labelRefreshEvery = 30 * time.Second
+
+var lastLabelRefresh time.Time
+
+// refreshMissingLabels names accounts that only started serving after the
+// startup auth scan, e.g. a credential that was disabled at startup and
+// enabled later. It reads the full auth list (disabled entries included)
+// but only fills labels of ledgers that already exist, so it never adds an
+// account card. Rate limited; a no-op when every account has a name.
+func refreshMissingLabels(now time.Time) {
+	mu.Lock()
+	missing := false
+	for _, l := range ledgers {
+		if l != nil && l.Key != unownedAccountKey && strings.TrimSpace(l.Label) == "" {
+			missing = true
+			break
+		}
+	}
+	if !missing || !hostCaps.Probed || (!lastLabelRefresh.IsZero() && now.Sub(lastLabelRefresh) < labelRefreshEvery) {
+		mu.Unlock()
+		return
+	}
+	lastLabelRefresh = now
+	mu.Unlock()
+	files, err := listAllClaudeAuths()
+	if err != nil {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, f := range files {
+		label := authLabel(f)
+		if label == "" {
+			continue
+		}
+		id, idx := strings.TrimSpace(f.ID), strings.TrimSpace(f.AuthIndex)
+		for _, l := range ledgers {
+			if l == nil || strings.TrimSpace(l.Label) != "" {
+				continue
+			}
+			if (id != "" && l.AuthID == id) || (idx != "" && l.AuthIndex == idx) {
+				l.Label = label
+			}
+		}
+	}
 }
 
 func authLabel(f hostAuthFile) string {

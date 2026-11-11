@@ -203,6 +203,7 @@ func revOf(v any) string {
 }
 
 func buildPageView(now time.Time) pageView {
+	refreshMissingLabels(now)
 	st := currentStatus()
 	interval := time.Duration(st.IntervalMin) * time.Minute
 

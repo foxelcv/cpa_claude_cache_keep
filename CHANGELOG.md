@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 (2026-11-10)
+
+- Fix: an account that started serving after plugin start (for example a credential that was disabled at startup and enabled later) showed as `#<auth_index>` instead of its email. The status page now re-reads account names from CPA when one is missing, at most every 30s, and only names accounts that already have a card.
+
 ## 0.9.0 (2026-11-09)
 
 Multi-account release. Needs a CPA host at plugin schema 5 or newer; account steering also needs `host.routing.set_session_policy` (CLIProxyAPI a5eb0948 or later on the 7iook fork).
