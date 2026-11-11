@@ -60,6 +60,12 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	compact := looksLikeCompact(firstUserText(body))
 	sid := claudeSessionID(headers, body)
 	contentID := contentSessionKey(model, body)
+	flush := false
+	defer func() {
+		if flush {
+			writeSavedTitles()
+		}
+	}()
 	mu.Lock()
 	defer mu.Unlock()
 	if kind != "" {
@@ -70,6 +76,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		return
 	}
 	id := resolveSessionIDLocked(sid, contentID)
+	flush, titlesDirty = titlesDirty, false
 	if existing, ok := sessions[id]; ok {
 		if !existing.CustomLabel && !(compact && strings.TrimSpace(existing.Label) != "") {
 			existing.Label = label
@@ -107,6 +114,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		AuthIndex:    authIndex,
 		AITitle:      takePendingTitleLocked(id),
 	}
+	restoreTitleLocked(sessions[id])
 }
 
 func setSessionOwnerLocked(item *session, authID, authIndex string, now time.Time) {
@@ -143,6 +151,9 @@ func rekeySessionLocked(item *session, newID string) {
 		return
 	}
 	oldID := item.ID
+	if moveSavedTitleLocked(oldID, newID) {
+		titlesDirty = true
+	}
 	if dest, ok := sessions[newID]; ok && dest != item {
 		if !dest.CustomLabel && item.CustomLabel {
 			dest.CustomLabel = true
@@ -165,6 +176,7 @@ func rekeySessionLocked(item *session, newID string) {
 	if t := takePendingTitleLocked(newID); t != "" {
 		item.AITitle = t
 	}
+	restoreTitleLocked(item)
 	if sessions == nil {
 		sessions = map[string]*session{}
 	}
@@ -198,18 +210,23 @@ func forgetSession(id string) bool {
 func renameSession(id, name string) bool {
 	name = sanitizeSessionName(name)
 	mu.Lock()
-	defer mu.Unlock()
 	item, ok := sessions[id]
 	if !ok {
+		mu.Unlock()
 		return false
 	}
 	if name == "" {
 		item.CustomLabel = false
 		item.Label = sessionLabel(item.Body)
-		return true
+	} else {
+		item.CustomLabel = true
+		item.Label = name
 	}
-	item.CustomLabel = true
-	item.Label = name
+	changed := rememberTitleLocked(id, nil, &name, time.Now())
+	mu.Unlock()
+	if changed {
+		writeSavedTitles()
+	}
 	return true
 }
 
@@ -373,6 +390,9 @@ func resetSessionsForTest() {
 	lastSubagentKind = ""
 	lastSubagentLabel = ""
 	pendingTitles = map[string]pendingTitle{}
+	savedTitles = map[string]savedTitle{}
+	titlesPath = ""
+	titlesDirty = false
 	cfg = defaultConfig()
 	settingsPath = ""
 	persistSettings = false

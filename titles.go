@@ -176,17 +176,21 @@ func applyAITitle(sid, title string, now time.Time) {
 	}
 	id := sidSessionKey(sid)
 	mu.Lock()
-	defer mu.Unlock()
+	changed := rememberTitleLocked(id, &title, nil, now)
 	if item, ok := sessions[id]; ok {
 		item.AITitle = title
-		return
-	}
-	for key, p := range pendingTitles {
-		if now.Sub(p.at) > titleCaptureTTL*15 {
-			delete(pendingTitles, key)
+	} else {
+		for key, p := range pendingTitles {
+			if now.Sub(p.at) > titleCaptureTTL*15 {
+				delete(pendingTitles, key)
+			}
 		}
+		pendingTitles[id] = pendingTitle{title: title, at: now}
 	}
-	pendingTitles[id] = pendingTitle{title: title, at: now}
+	mu.Unlock()
+	if changed {
+		writeSavedTitles()
+	}
 }
 
 // takePendingTitleLocked returns a title that arrived before the session.

@@ -276,7 +276,7 @@ func isCompactRequest(headers http.Header, body []byte) bool {
 }
 
 func sessionLabel(body []byte) string {
-	text := strings.Join(strings.Fields(firstUserText(body)), " ")
+	text := strings.Join(strings.Fields(firstUserPrompt(body)), " ")
 	if text == "" {
 		return "未命名对话"
 	}
@@ -384,4 +384,73 @@ func sessionDue(lastSeen, lastPing, now time.Time, interval time.Duration) bool 
 	n := now.Sub(anchor) / interval
 	slotStart := anchor.Add(n * interval)
 	return lastPing.Before(slotStart)
+}
+
+// systemReminderTags are blocks Claude Code adds to user turns; they are not
+// what the user typed, so a session name skips them.
+var systemReminderTags = []string{"system-reminder"}
+
+// stripSystemReminders removes <system-reminder>…</system-reminder> spans.
+// An unclosed tag drops the rest of the text.
+func stripSystemReminders(text string) string {
+	for _, tag := range systemReminderTags {
+		open, closeTag := "<"+tag+">", "</"+tag+">"
+		for {
+			i := strings.Index(text, open)
+			if i < 0 {
+				break
+			}
+			j := strings.Index(text[i:], closeTag)
+			if j < 0 {
+				text = text[:i]
+				break
+			}
+			text = text[:i] + text[i+j+len(closeTag):]
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
+// firstUserPrompt is the first thing the user typed: the first user turn
+// with text left once system reminders are removed. It falls back to
+// firstUserText when every early turn is only reminders.
+func firstUserPrompt(body []byte) string {
+	var found string
+	seen := 0
+	gjson.GetBytes(body, "messages").ForEach(func(idx, msg gjson.Result) bool {
+		role := strings.ToLower(msg.Get("role").String())
+		if role != "user" && !(role == "" && idx.Int() == 0) {
+			return true
+		}
+		seen++
+		if t := promptText(msg.Get("content")); t != "" {
+			found = t
+			return false
+		}
+		return seen < 3
+	})
+	if found != "" {
+		return found
+	}
+	return firstUserText(body)
+}
+
+// promptText reads one user turn block by block, so long reminder blocks
+// (CLAUDE.md can be many KB) cannot push the typed text past a length cap.
+func promptText(content gjson.Result) string {
+	if content.Type == gjson.String {
+		return stripSystemReminders(content.String())
+	}
+	var found string
+	content.ForEach(func(_, block gjson.Result) bool {
+		if block.Get("type").String() != "text" && !block.Get("text").Exists() {
+			return true
+		}
+		if t := stripSystemReminders(block.Get("text").String()); t != "" {
+			found = t
+			return false
+		}
+		return true
+	})
+	return found
 }

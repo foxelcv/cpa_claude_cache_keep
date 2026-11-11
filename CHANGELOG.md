@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2 (2026-11-11)
+
+- Fix: session titles were lost on every CPA restart. Claude Code names a session only once, at its start, so long-running sessions that kept going after a restart never got a title back. Claude Code's title and your own name for a session are now saved to `claude-cache-keepalive.titles.json` next to the settings file (at most 500 sessions, dropped after 30 days unseen) and restored when the session shows up again.
+- Fix: when a session has no title, its fallback name skipped nothing and showed Claude Code's `<system-reminder>` blocks ("<system-reminder> Attribution for git comm…"). The fallback now skips those blocks and uses the first text you typed.
+
 ## 0.9.1 (2026-11-10)
 
 - Fix: an account that started serving after plugin start (for example a credential that was disabled at startup and enabled later) showed as `#<auth_index>` instead of its email. The status page now re-reads account names from CPA when one is missing, at most every 30s, and only names accounts that already have a card.

@@ -70,7 +70,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.9.1"
+	pluginVersion = "0.9.2"
 )
 
 type envelope struct {
@@ -307,10 +307,22 @@ func applyConfig(request []byte) {
 	}
 	next := parseConfig(req.ConfigYAML)
 	state, v1Raw, loaded := loadSettingsState()
+	titles := loadSavedTitles()
 	mu.Lock()
 	cfg = next
 	if loaded {
 		settingsState = state
+	}
+	for id, t := range titles {
+		if _, ok := savedTitles[id]; !ok {
+			if savedTitles == nil {
+				savedTitles = map[string]savedTitle{}
+			}
+			savedTitles[id] = t
+		}
+	}
+	for _, item := range sessions {
+		restoreTitleLocked(item)
 	}
 	mu.Unlock()
 	if v1Raw != nil {
