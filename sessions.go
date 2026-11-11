@@ -54,12 +54,19 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		// of the snapshot so keepalive keeps replaying the real turn.
 		return
 	}
+	if isCompactSummaryBody(body) {
+		// The /compact (or auto-compact) summary request itself. The user
+		// may compact and walk away for hours, so stop keepalive right now
+		// instead of waiting for a next turn that may never come. The
+		// snapshot keeps the last real turn.
+		compactSessionOff(claudeSessionID(headers, body), contentSessionKey(model, body), time.Now())
+		return
+	}
 	kind := subagentKind(headers, body)
 	now := time.Now()
 	info := inspectBody(body)
 	label := sessionLabel(body)
 	compact := looksLikeCompact(firstUserText(body))
-	mark := compactMark(body)
 	sid := claudeSessionID(headers, body)
 	contentID := contentSessionKey(model, body)
 	flush := false
@@ -82,15 +89,6 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	if existing, ok := sessions[id]; ok {
 		if !existing.CustomLabel && !(compact && strings.TrimSpace(existing.Label) != "") {
 			existing.Label = label
-		}
-		if mark != "" && mark != compactMark(existing.Body) {
-			// A fresh /compact (or auto-compact): the old prefix cache is
-			// gone and the chat may sit idle for hours, so stop keepalive.
-			// Later turns carry the same summary and leave a manual re-enable alone.
-			if existing.Enabled {
-				existing.Enabled = false
-				existing.CompactOffAt = now
-			}
 		}
 		existing.Model = model
 		existing.SourceFormat = sourceFormat
@@ -193,6 +191,29 @@ func rekeySessionLocked(item *session, newID string) {
 		sessions = map[string]*session{}
 	}
 	sessions[newID] = item
+}
+
+// compactSessionOff turns keepalive off for the session a compact summary
+// request belongs to. It never creates or rekeys a session.
+func compactSessionOff(sid, contentID string, now time.Time) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	item, ok := sessions[contentID]
+	if sid != "" {
+		if byID, found := sessions[sidSessionKey(sid)]; found {
+			item, ok = byID, true
+		}
+	}
+	if !ok || item == nil {
+		return false
+	}
+	item.LastSeen = now
+	if !item.Enabled {
+		return false
+	}
+	item.Enabled = false
+	item.CompactOffAt = now
+	return true
 }
 
 func setSessionEnabled(id string, enabled bool) bool {

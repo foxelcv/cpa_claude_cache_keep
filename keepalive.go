@@ -219,19 +219,32 @@ func looksLikeCompact(text string) bool {
 	return strings.Contains(t, "<summary>") && strings.Contains(t, "continue")
 }
 
-// compactMark identifies the compact summary a post-compact chat starts
-// from, or "" when the chat is not a compact continuation. A new mark on a
-// known session means a fresh compaction happened.
-func compactMark(body []byte) string {
-	if len(body) == 0 {
-		return ""
+// isCompactSummaryBody reports whether this is Claude Code's compact
+// request: the last user turn carries the summary prompt. Blocks are checked
+// one by one so long reminder blocks cannot push the prompt past a cap.
+func isCompactSummaryBody(body []byte) bool {
+	var last gjson.Result
+	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+		if strings.EqualFold(msg.Get("role").String(), "user") {
+			last = msg.Get("content")
+		}
+		return true
+	})
+	if !last.Exists() {
+		return false
 	}
-	prompt := firstUserPrompt(body)
-	if !looksLikeCompact(prompt) && !looksLikeCompact(firstUserText(body)) {
-		return ""
+	if last.Type == gjson.String {
+		return isCompactSummaryPrompt(strings.ToLower(last.String()))
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(prompt)))
-	return hex.EncodeToString(sum[:8])
+	found := false
+	last.ForEach(func(_, block gjson.Result) bool {
+		if isCompactSummaryPrompt(strings.ToLower(block.Get("text").String())) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found || isCompactSummaryPrompt(contentText(last))
 }
 
 func lastUserText(body []byte) string {
@@ -251,10 +264,14 @@ func isCompactSummaryPrompt(text string) bool {
 	if t == "" {
 		return false
 	}
+	// Checked against Claude Code 2.1.302: full compact ("of the
+	// conversation so far"), compact for a continuing session ("of this
+	// conversation"), partial compact ("of the RECENT portion"), each with
+	// or without the <analysis> block.
 	markers := []string{
 		"critical: respond with text only. do not call any tools.",
-		"your task is to create a detailed summary of the conversation so far",
-		"an <analysis> block followed by a <summary> block",
+		"your task is to create a detailed summary of ",
+		"<summary>",
 	}
 	for _, marker := range markers {
 		if !strings.Contains(t, marker) {
@@ -280,7 +297,7 @@ func isCompactRequest(headers http.Header, body []byte) bool {
 	if looksLikeCompact(firstUserText(body)) || looksLikeCompact(lastUserText(body)) || looksLikeCompact(systemText(body)) {
 		return true
 	}
-	if isCompactSummaryPrompt(lastUserText(body)) {
+	if isCompactSummaryBody(body) {
 		return true
 	}
 	if hasCompactAPIEdit(body) {

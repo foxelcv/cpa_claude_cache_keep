@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.4 (2026-11-11)
+
+- Keepalive now turns itself off the moment a session is compacted. When Claude Code's `/compact` (or auto-compact) summary request passes through CPA, that session's keepalive switches off and the status page shows "压缩后已自动关闭". No later message is needed, so "compact now, come back in a few hours" works. The summary request does not replace the keepalive snapshot. Turning keepalive back on afterwards sticks until the next compaction.
+- The quota guard now also spots the compact summary prompt when long reminder blocks come before it in the same turn.
+- Replaces the 0.9.3 rule, which waited for the first turn after a compact and so never fired when you compacted and stopped.
+
 ## 0.9.3 (2026-11-11)
 
 - Keepalive now turns itself off when a session is compacted (`/compact` or auto-compact). The first turn that continues from a new compact summary switches that session's keepalive off and the status page shows "压缩后已自动关闭". Later turns on the same summary leave it alone, so turning keepalive back on after a compact sticks until the next compaction. A session first seen after its compaction (for example after a CPA restart) is not touched.
