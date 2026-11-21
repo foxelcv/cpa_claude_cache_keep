@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestWeightedUnitsPrefersCacheRead(t *testing.T) {
 	d := pluginapi.UsageDetail{
-		InputTokens:         100000,
+		InputTokens:         5000, // raw input_tokens: already excludes cache
 		CacheReadTokens:     90000,
 		CacheCreationTokens: 5000,
 		OutputTokens:        1,

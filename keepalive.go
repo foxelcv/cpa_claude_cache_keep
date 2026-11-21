@@ -33,6 +33,7 @@ type pluginConfig struct {
 	FiveHourBudget   int64  `yaml:"five_hour_budget"`
 	GuardChat        *bool  `yaml:"guard_chat"`
 	MessagesURL      string `yaml:"messages_url"`
+	DiagLog          *bool  `yaml:"diag_log"`
 }
 
 func defaultConfig() pluginConfig {

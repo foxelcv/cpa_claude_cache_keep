@@ -42,7 +42,7 @@ Requires a CPA host at plugin schema 5 or newer; account steering also needs `ho
 
 ### Build
 
-Needs Go **1.26+** (CLIProxyAPI v7 SDK) and CGO (Linux: `gcc`; macOS: Xcode CLI tools). Must be **`-buildmode=c-shared`**, not `-buildmode=plugin`.
+Needs Go **1.26.10+** (CLIProxyAPI v8 SDK, v8.0.80) and CGO (Linux: `gcc`; macOS: Xcode CLI tools). Must be **`-buildmode=c-shared`**, not `-buildmode=plugin`.
 
 ```bash
 make test
@@ -146,6 +146,7 @@ Cache misses are usually a **prefix change**, not a missing 1-token output: `cur
 | `five_hour_budget` | 0 | Weighted fallback with no 5h headers; `0` trusts headers only |
 | `guard_chat` | true | Intercept new Claude chats after the stop line |
 | `guard_chat` → status page | | The status page sets a guard mode per account (`block` / `migrate` / `off`); `guard_chat: false` maps to `off` |
+| `diag_log` | true | Write a `claude-cache-keepalive diag:` log line per request / title reply (see 「诊断」 on the status page). The page switch overrides it |
 | `messages_url` | | Deprecated since 0.9.0, ignored |
 
 ### How to tell it works
@@ -187,7 +188,7 @@ If upstream TTL is still 5 minutes, a 50-minute ping is too late. Set `promptCac
 
 ### 编译
 
-需要 Go **1.26+**（CLIProxyAPI v7 SDK）和 CGO（Linux 装 `gcc`，macOS 有 Xcode CLI tools）。必须用 **`-buildmode=c-shared`**，不要用 `-buildmode=plugin`。
+需要 Go **1.26.10+**（CLIProxyAPI v8 SDK，v8.0.80）和 CGO（Linux 装 `gcc`，macOS 有 Xcode CLI tools）。必须用 **`-buildmode=c-shared`**，不要用 `-buildmode=plugin`。
 
 ```bash
 make test
@@ -291,6 +292,7 @@ plugins:
 | `five_hour_budget` | 0 | 没有上游 5h 用量头时的加权后备；`0` 表示只信用量头 |
 | `guard_chat` | true | 到达停线后拦截 CPA 上的新 Claude 对话 |
 | `guard_chat` → 状态页 | | 状态页按账号选拦截方式（`block` / `migrate` / `off`）；`guard_chat: false` 对应 `off` |
+| `diag_log` | true | 每个请求 / 标题回复写一行 `claude-cache-keepalive diag:` 日志（状态页「诊断」）。状态页开关优先 |
 | `messages_url` | | 0.9.0 起弃用，忽略 |
 
 ### 怎么确认有效

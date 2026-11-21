@@ -44,6 +44,19 @@ type pageView struct {
 	Defaults    settingsView
 	HasQuotaLog bool
 	QuotaLog    []quotaRow
+
+	DiagLog   bool
+	DiagSeen  int64
+	DiagRows  []diagRow
+	DiagUsage string
+}
+
+type diagRow struct {
+	At    string
+	Event string
+	Main  string // one-line summary
+	Extra string // second line: headers, preview, types
+	Class string
 }
 
 type quotaRow struct {
@@ -157,6 +170,8 @@ type sessionView struct {
 	BodySize    string
 	SeenISO     string
 	SeenText    string
+	UsageLine   string
+	UsageTip    string
 	rank        int
 	next        time.Time
 	seen        time.Time
@@ -246,7 +261,11 @@ func buildPageView(now time.Time) pageView {
 		NextPingText: shortClock(st.NextPingAt),
 		Defaults:     defaults,
 		HasQuotaLog:  len(st.QuotaLog) > 0,
+		DiagLog:      diagLogEnabled(),
 	}
+	view.DiagRows, view.DiagSeen = buildDiagRows(now)
+	c := usageCountersSnapshot()
+	view.DiagUsage = fmt.Sprintf("用量记录 %d：主线程 %d · 子代理 %d · 辅助 %d · 无会话 %d · 保活 %d · 最近前缀 %s", c.Records, c.Main, c.Subagent, c.Helper, c.NoSession, c.Keepalive, dash(c.LastPrefix))
 	if st.SubagentSkipped > 0 {
 		view.SubagentNote = fmt.Sprintf("已跳过 %d 次子代理请求，不进保活名单（最近：%s %s）", st.SubagentSkipped, dash(st.LastSubagentKind), st.LastSubagentLabel)
 	}
@@ -515,6 +534,9 @@ func buildSessionView(item session, now time.Time, interval time.Duration, label
 		seen:        item.LastSeen,
 	}
 	sv.TitleSource = titleSource
+	if u, ok := sessionUsageFor(item.ID); ok {
+		sv.UsageLine, sv.UsageTip = usageLine(u)
+	}
 	if sv.Verdict == "—" {
 		sv.Verdict = "尚无保活"
 	}
@@ -944,6 +966,8 @@ details.log summary b{color:var(--cck-text);font-weight:600}
 .logwrap th{color:var(--cck-text-3);font-weight:500}
 .logwrap tr.fail td{color:var(--cck-danger)}
 .logwrap .raw{color:var(--cck-text-3);word-break:break-all}
+.meta.usage{color:var(--cck-text-3);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.diagbar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;padding:0 16px 10px;color:var(--cck-text-3);font-size:12px}
 footer{margin-top:14px;color:var(--cck-text-3);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center}
 footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;text-decoration:underline;font-size:12px}
 .defaults{margin-top:10px;border:1px solid var(--cck-border);border-radius:10px}
@@ -1095,6 +1119,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
         <div role="cell">
           <div class="title"><span class="t" data-act="rename" title="{{.Title}}（点击改名）" tabindex="0">{{.Title}}</span>{{if eq .TitleSource "custom"}}<span class="src" title="自定义名">✎</span>{{else if eq .TitleSource "ai"}}<span class="src" title="Claude Code 生成的标题">AI</span>{{end}}{{if .ChipText}}<span class="chip {{.ChipClass}}"{{if .ChipTitle}} title="{{.ChipTitle}}"{{end}}><svg class="i" aria-hidden="true"><use href="#{{.ChipIcon}}"/></svg>{{.ChipText}}</span>{{end}}</div>
           <div class="meta num" title="TTL {{.CacheTTL}} · 请求体 {{.BodySize}} · 最近请求 {{.SeenText}}">{{.Model}} · {{.Messages}} 条 · {{.ShortID}} · 最近 <time datetime="{{.SeenISO}}" data-fmt="rel">{{.SeenText}}</time></div>
+          {{if .UsageLine}}<div class="meta usage num" title="{{.UsageTip}}">{{.UsageLine}}</div>{{end}}
           {{if .Error}}<div class="rowerr" role="button" tabindex="0" data-act="err" title="{{.Error}}">{{.Error}}</div>{{end}}
         </div>
         <div role="cell"><span class="chip {{.HitClass}}">{{if eq .HitClass "b-ok"}}<svg class="i" aria-hidden="true"><use href="#i-check"/></svg>{{end}}{{.HitText}}</span><div class="c2 num" data-verdict>上次 {{.Verdict}}</div></div>
@@ -1131,6 +1156,16 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
       <table>
         <thead><tr><th>时间</th><th>类型</th><th>模型</th><th>5h</th><th>7d</th><th>缓存</th><th>原始头</th></tr></thead>
         <tbody>{{range .QuotaLog}}<tr class="{{.RowClass}}"><td class="num">{{.At}}</td><td>{{.Kind}}</td><td>{{.Model}}</td><td class="num">{{.Util5h}} {{.Status5h}}</td><td class="num">{{.Util7d}}</td><td>{{.Cache}}</td><td class="raw">{{.Raw}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>{{end}}
+  </details>
+  <details class="log" id="cck-diag">
+    <summary><b>诊断</b> · 标题与会话识别 · 最近 {{len .DiagRows}} 条（共 {{.DiagSeen}}）· 日志 {{if .DiagLog}}开{{else}}关{{end}}</summary>
+    <div class="diagbar"><span>{{.DiagUsage}}</span> <button class="btn sm" type="button" data-act="diag-log" data-on="{{if .DiagLog}}0{{else}}1{{end}}">{{if .DiagLog}}关闭诊断日志{{else}}开启诊断日志{{end}}</button></div>
+    {{if .DiagRows}}<div class="logwrap">
+      <table>
+        <thead><tr><th>时间</th><th>类型</th><th>摘要</th><th>细节</th></tr></thead>
+        <tbody>{{range .DiagRows}}<tr class="{{.Class}}"><td class="num">{{.At}}</td><td>{{.Event}}</td><td>{{.Main}}</td><td class="raw">{{.Extra}}</td></tr>{{end}}</tbody>
       </table>
     </div>{{end}}
   </details>
@@ -1171,7 +1206,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
 const statusJS = `
 (function(){
   'use strict';
-  var STRIP=['toggle','on','forget','rename','name','ping','bulk','account','acc_stop','acc_guard','acc_auto','acc_reset','def_stop','def_guard','def_auto','stop','guard'];
+  var STRIP=['toggle','on','forget','rename','name','ping','bulk','account','acc_stop','acc_guard','acc_auto','acc_reset','def_stop','def_guard','def_auto','stop','guard','diag_log'];
   var toastEl=document.getElementById('cck-toast'), toastTimer=0, lastOK=Date.now(), fails=0, inflight=null;
   var filt={f:'all',acct:'',q:''};
   try{ var sv=JSON.parse(sessionStorage.getItem('cck-filter')||'null'); if(sv) filt=Object.assign(filt,sv); }catch(e){}
@@ -1278,17 +1313,19 @@ const statusJS = `
     var curIds=$$('section.acct').map(function(s){return s.id;}).join(','), newIds=$$('section.acct',nv).map(function(s){return s.id;}).join(',');
     if(curIds!==newIds){
       if(anyBusy()) return;
-      var defOpen=!$('#cck-defaults').hidden, logOpen=$('#cck-log')&&$('#cck-log').open;
+      var defOpen=!$('#cck-defaults').hidden, logOpen=$('#cck-log')&&$('#cck-log').open, diagOpen=$('#cck-diag')&&$('#cck-diag').open;
       $('#view').innerHTML=nv.innerHTML;
-      $('#cck-defaults').hidden=!defOpen; if($('#cck-log')) $('#cck-log').open=!!logOpen;
+      $('#cck-defaults').hidden=!defOpen; if($('#cck-log')) $('#cck-log').open=!!logOpen; if($('#cck-diag')) $('#cck-diag').open=!!diagOpen;
     } else {
       $$('[data-region]',nv).forEach(function(n){
         var id=n.getAttribute('data-region'), cur=$('[data-region="'+id+'"]');
         if(!cur||cur.getAttribute('data-rev')===n.getAttribute('data-rev')||busy(cur)) return;
         cur.replaceWith(document.importNode(n,true));
       });
-      var nl=$('#cck-log',nv), cl=$('#cck-log');
-      if(nl&&cl){ var o=cl.open; cl.innerHTML=nl.innerHTML; cl.open=o; }
+      ['#cck-log','#cck-diag'].forEach(function(sel){
+        var nl=$(sel,nv), cl=$(sel);
+        if(nl&&cl){ var o=cl.open; cl.innerHTML=nl.innerHTML; cl.open=o; }
+      });
     }
     applyCollapsed(); applyFilters(); fmtAll(document); restoreFocus(fk);
   }
@@ -1448,6 +1485,8 @@ const statusJS = `
       act({forget:id}).then(function(){ toast('已忘记「'+title+'」'); }); break;
     case 'err':
       el.classList.toggle('open'); break;
+    case 'diag-log':
+      act({diag_log:el.getAttribute('data-on')}); break;
     case 'defaults':
       var d=$('#cck-defaults'), o=d.hidden; d.hidden=!o; $$('[data-act="defaults"]').forEach(function(b){ if(b.hasAttribute('aria-expanded')) b.setAttribute('aria-expanded',o?'true':'false'); });
       if(o){ resetForm($('form',d)); d.scrollIntoView({block:'nearest'}); } break;

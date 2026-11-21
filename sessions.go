@@ -434,4 +434,6 @@ func resetSessionsForTest() {
 	titleMu.Lock()
 	titleCaptures = map[string]*titleCapture{}
 	titleMu.Unlock()
+	resetSessionUsageForTest()
+	resetDiagForTest()
 }

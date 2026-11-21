@@ -71,6 +71,7 @@ type persistedSettingsV2 struct {
 	Version  int                            `json:"version"`
 	Defaults accountSettingsJSON            `json:"defaults"`
 	Accounts map[string]accountSettingsJSON `json:"accounts,omitempty"`
+	DiagLog  *bool                          `json:"diag_log,omitempty"`
 }
 
 type accountSettingsPatch struct {

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/tidwall/gjson"
 )
 
@@ -25,6 +25,10 @@ type titleCapture struct {
 	sid     string
 	text    strings.Builder
 	started time.Time
+	// 0.9.5 diagnostics: SSE event/delta/block types seen, and whether this
+	// is only a title-like request watched for the 诊断 log (never applied).
+	types    typeSet
+	diagOnly bool
 }
 
 var (
@@ -71,41 +75,62 @@ func handleStreamChunk(raw []byte) ([]byte, error) {
 
 func handleResponseAfter(raw []byte) ([]byte, error) {
 	var req pluginapi.ResponseInterceptRequest
-	if err := json.Unmarshal(raw, &req); err != nil || !isTitleRequest(req.OriginalRequest) {
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return okEnvelope(pluginapi.ResponseInterceptResponse{})
+	}
+	title := isTitleRequest(req.OriginalRequest)
+	if !title && !looksLikeOtherTitlePrompt(req.OriginalRequest) {
 		return okEnvelope(pluginapi.ResponseInterceptResponse{})
 	}
 	sid := claudeSessionID(req.RequestHeaders, req.OriginalRequest)
-	if sid == "" {
-		return okEnvelope(pluginapi.ResponseInterceptResponse{})
-	}
 	var text strings.Builder
+	var types typeSet
 	gjson.GetBytes(req.Body, "content").ForEach(func(_, block gjson.Result) bool {
+		types.add("block:" + block.Get("type").String())
 		if block.Get("type").String() == "text" {
 			text.WriteString(block.Get("text").String())
 		}
 		return true
 	})
-	applyAITitle(sid, parseTitleText(text.String()), time.Now())
+	if !gjson.GetBytes(req.Body, "content").Exists() {
+		types.add("no-content")
+	}
+	parsed := parseTitleText(text.String())
+	if !req.Stream {
+		// Streamed replies are diagnosed by the chunk interceptor.
+		diagTitleResult("response", !title, sid, req.RequestID, text.String(), parsed, types.seen)
+	}
+	if title && sid != "" {
+		applyAITitle(sid, parsed, time.Now())
+	}
 	return okEnvelope(pluginapi.ResponseInterceptResponse{})
 }
 
 func startTitleCapture(requestID string, headers map[string][]string, original []byte) {
-	if requestID == "" || !isTitleRequest(original) {
+	if requestID == "" {
+		return
+	}
+	title := isTitleRequest(original)
+	if !title && !looksLikeOtherTitlePrompt(original) {
 		return
 	}
 	sid := claudeSessionID(headers, original)
-	if sid == "" {
-		return
-	}
 	now := time.Now()
+	var expired []*titleCapture
 	titleMu.Lock()
-	defer titleMu.Unlock()
 	for id, c := range titleCaptures {
 		if now.Sub(c.started) > titleCaptureTTL {
+			expired = append(expired, c)
 			delete(titleCaptures, id)
 		}
 	}
-	titleCaptures[requestID] = &titleCapture{sid: sid, started: now}
+	// A title request without a session id is still watched so the
+	// diagnostics can say why no title was applied.
+	titleCaptures[requestID] = &titleCapture{sid: sid, started: now, diagOnly: !title}
+	titleMu.Unlock()
+	for _, c := range expired {
+		diagTitleResult("stream(expired, no message_stop)", c.diagOnly, c.sid, "", c.text.String(), parseTitleText(c.text.String()), c.types.seen)
+	}
 }
 
 // feedTitleChunk appends text deltas from Anthropic SSE events and applies
@@ -113,19 +138,30 @@ func startTitleCapture(requestID string, headers map[string][]string, original [
 func feedTitleChunk(requestID string, body []byte) {
 	done := false
 	var add strings.Builder
+	var seen typeSet
 	for _, line := range strings.Split(string(body), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		switch gjson.Get(data, "type").String() {
+		ev := gjson.Get(data, "type").String()
+		if ev != "" {
+			seen.add("event:" + ev)
+		}
+		switch ev {
+		case "content_block_start":
+			seen.add("block:" + gjson.Get(data, "content_block.type").String())
 		case "content_block_delta":
+			seen.add("delta:" + gjson.Get(data, "delta.type").String())
 			if gjson.Get(data, "delta.type").String() == "text_delta" {
 				add.WriteString(gjson.Get(data, "delta.text").String())
 			}
 		case "message_stop":
 			done = true
+		case "message_start", "message_delta", "content_block_stop", "ping":
+		default:
+			seen.add("event:" + ev)
 		}
 	}
 	titleMu.Lock()
@@ -134,17 +170,26 @@ func feedTitleChunk(requestID string, body []byte) {
 		titleMu.Unlock()
 		return
 	}
+	for _, t := range seen.seen {
+		capture.types.add(t)
+	}
 	if capture.text.Len() < titleCaptureLimit {
 		capture.text.WriteString(add.String())
 	}
 	var sid, text string
+	var types []string
+	diagOnly := capture.diagOnly
 	if done {
-		sid, text = capture.sid, capture.text.String()
+		sid, text, types = capture.sid, capture.text.String(), append([]string(nil), capture.types.seen...)
 		delete(titleCaptures, requestID)
 	}
 	titleMu.Unlock()
 	if done {
-		applyAITitle(sid, parseTitleText(text), time.Now())
+		parsed := parseTitleText(text)
+		diagTitleResult("stream", diagOnly, sid, requestID, text, parsed, types)
+		if !diagOnly {
+			applyAITitle(sid, parsed, time.Now())
+		}
 	}
 }
 

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/tidwall/gjson"
 )
 
@@ -78,7 +78,7 @@ func parseKeepaliveUsage(body []byte) keepaliveUsage {
 		return keepaliveUsage{}
 	}
 	return keepaliveUsage{OK: true, Detail: pluginapi.UsageDetail{
-		InputTokens:         u.Get("input_tokens").Int() + u.Get("cache_read_input_tokens").Int() + u.Get("cache_creation_input_tokens").Int(),
+		InputTokens:         u.Get("input_tokens").Int(), // raw, like CPA's usage records
 		OutputTokens:        u.Get("output_tokens").Int(),
 		CacheReadTokens:     u.Get("cache_read_input_tokens").Int(),
 		CacheCreationTokens: u.Get("cache_creation_input_tokens").Int(),

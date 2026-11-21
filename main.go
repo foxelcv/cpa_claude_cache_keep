@@ -64,13 +64,13 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.9.4"
+	pluginVersion = "0.9.5"
 )
 
 type envelope struct {
@@ -188,6 +188,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
 	stopLoop()
+	flushSessionUsage()
 }
 
 func handleMethod(method string, request []byte) ([]byte, error) {
@@ -206,6 +207,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(pluginRegistration())
 	case pluginabi.MethodPluginShutdown:
 		stopLoop()
+		flushSessionUsage()
 		return okEnvelope(map[string]any{})
 	case pluginabi.MethodRequestInterceptBefore:
 		return handleInterceptBefore(request)
@@ -287,6 +289,7 @@ func pluginRegistration() registration {
 				{Name: "reserve_percent", Type: pluginapi.ConfigFieldTypeInteger, Description: "How much of the 5-hour window to leave after stop_percent. Default 5. Ignored if stop_percent is set."},
 				{Name: "five_hour_budget", Type: pluginapi.ConfigFieldTypeInteger, Description: "Fallback weighted budget if upstream 5h headers are missing. 0 uses Anthropic utilization headers."},
 				{Name: "guard_chat", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Default guard on/off (block when true, off when false). The status page sets block/migrate/off per account. Default true."},
+				{Name: "diag_log", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Write one host log line per Claude request and title reply (title diagnostics, 0.9.5). Default true; the status page can switch it."},
 				{Name: "messages_url", Type: pluginapi.ConfigFieldTypeString, Description: "Deprecated since 0.9.0 and ignored; keepalive goes through host.model.execute pinned to the session's credential."},
 			},
 		},
@@ -308,6 +311,7 @@ func applyConfig(request []byte) {
 	next := parseConfig(req.ConfigYAML)
 	state, v1Raw, loaded := loadSettingsState()
 	titles := loadSavedTitles()
+	loadSessionUsage()
 	mu.Lock()
 	cfg = next
 	if loaded {
@@ -342,7 +346,11 @@ func handleInterceptAfter(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return okEnvelope(pluginapi.RequestInterceptResponse{})
 	}
-	if isKeepaliveRequest(req.Headers) || !isClaudeUpstream(req.ToFormat, req.Model) || len(req.Body) == 0 {
+	if isKeepaliveRequest(req.Headers) {
+		noteRequestKind(req.RequestID, req.TraceID, "keepalive", time.Now())
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
+	}
+	if !isClaudeUpstream(req.ToFormat, req.Model) || len(req.Body) == 0 {
 		return okEnvelope(pluginapi.RequestInterceptResponse{})
 	}
 	authID, authIndex := selectedAuthFromMetadata(req.Metadata)
@@ -367,7 +375,48 @@ func handleInterceptAfter(raw []byte) ([]byte, error) {
 		}
 	}
 	upsertSessionOwned(req.Model, req.SourceFormat, req.ToFormat, req.Headers, req.Body, authID, authIndex)
+	observeRequest(req.RequestID, req.TraceID, req.Model, req.Headers, req.Body)
 	return okEnvelope(pluginapi.RequestInterceptResponse{})
+}
+
+// observeRequest feeds the title diagnostics and the per-session usage
+// table: it notes what kind of request this is so its usage record can be
+// classified, and the session's working directory.
+func observeRequest(requestID, traceID, model string, headers http.Header, body []byte) {
+	now := time.Now()
+	e := diagForRequest(model, headers, body, requestID)
+	kind := reqKindMain
+	switch {
+	case e.Title:
+		kind, e.Skip = reqKindTitle, "title"
+	case e.Compact == "summary":
+		kind, e.Skip = reqKindCompact, "compact-summary"
+	case subagentKind(headers, body) != "":
+		kind, e.Skip = reqKindSub, "subagent:"+subagentKind(headers, body)
+	case !isKeepaliveCandidate(body):
+		kind, e.Skip = "helper", "helper"
+	}
+	// Newer Claude Code identifies auxiliary/compaction requests explicitly.
+	// Classification affects only usage context occupancy, not title logic.
+	if kind == reqKindMain {
+		switch strings.ToLower(headerGetCI(headers, "X-Claude-Code-Request-Class")) {
+		case "compaction":
+			kind = reqKindCompact
+		case "subagent":
+			kind = reqKindSub
+		case "auxiliary", "workflow", "side_reply":
+			kind = "helper"
+		}
+	}
+	noteRequestKind(requestID, traceID, kind, now)
+	if kind == reqKindMain {
+		sid := claudeSessionID(headers, body)
+		if sid == "" {
+			sid = userIDSessionID(body) // CPA's second session source
+		}
+		noteSessionMeta(sid, model, workdirFromBody(body), hasLongContextBeta(headerGetCI(headers, "Anthropic-Beta")), now)
+	}
+	pushDiag(e)
 }
 
 // blockAppliesTo reports whether the block guard may stop a request on this
@@ -405,7 +454,11 @@ func handleUsage(raw []byte) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return
 	}
-	recordUsage(rec)
+	keep := recordUsage(rec)
+	if isClaudeUpstream(rec.Provider, rec.Model) || isClaudeUpstream("", rec.Model) {
+		read, write := cacheTokensFromDetail(rec.Detail)
+		recordSessionUsage(raw, rec.Model, rec.Failed, keep, rec.Detail.InputTokens, rec.Detail.OutputTokens, read, write, rec.RequestedAt)
+	}
 	go syncRoutingPolicies(time.Now())
 }
 
@@ -472,6 +525,14 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		go syncRoutingPolicies(time.Now())
 		redirect = true
 	}
+	switch queryGet(req.Query, "diag_log") {
+	case "1":
+		setDiagLog(true)
+		redirect = true
+	case "0":
+		setDiagLog(false)
+		redirect = true
+	}
 	if key, ok := knownAccountKey(queryGet(req.Query, "account")); ok {
 		if queryGet(req.Query, "acc_reset") == "1" {
 			clearAccountSettings(key)
@@ -505,7 +566,7 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 // forms, and Sec-Fetch-Site rejects cross-site browser requests outright.
 const pageActionHeader = "X-Cck-Action"
 
-var writeQueryKeys = []string{"toggle", "forget", "rename", "ping", "stop", "guard", "bulk", "account", "def_stop", "def_guard", "def_auto"}
+var writeQueryKeys = []string{"toggle", "forget", "rename", "ping", "stop", "guard", "bulk", "account", "def_stop", "def_guard", "def_auto", "diag_log"}
 
 func queryHasWrite(query map[string][]string) bool {
 	for _, k := range writeQueryKeys {
@@ -645,6 +706,7 @@ func pingLoop(stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 			syncRoutingPolicies(time.Now())
+			flushSessionUsage()
 			sent, n, err := pingOnce()
 			if !sent {
 				continue

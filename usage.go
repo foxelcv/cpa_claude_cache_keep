@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
@@ -106,13 +106,12 @@ func withKeepaliveHeader(headers http.Header) http.Header {
 	return out
 }
 
+// weightedUnits follows CPA's Claude usage parsing: InputTokens is the raw
+// input_tokens field, which already excludes cache reads and cache writes
+// (0.9.4 and earlier subtracted the cache a second time).
 func weightedUnits(model string, d pluginapi.UsageDetail) int64 {
-	cacheRead := d.CacheReadTokens
-	if cacheRead == 0 {
-		cacheRead = d.CachedTokens
-	}
-	cacheWrite := d.CacheCreationTokens
-	uncached := d.InputTokens - cacheRead - cacheWrite
+	cacheRead, cacheWrite := cacheTokensFromDetail(d)
+	uncached := d.InputTokens
 	if uncached < 0 {
 		uncached = 0
 	}
@@ -126,12 +125,16 @@ func weightedUnits(model string, d pluginapi.UsageDetail) int64 {
 	return units * modelWeight(model)
 }
 
+// cacheTokensFromDetail returns cache read and cache write tokens. CPA sets
+// CachedTokens to CacheCreationTokens when nothing was read, so it is only a
+// fallback for hosts that report neither split field; a full cache miss is
+// never counted as a read.
 func cacheTokensFromDetail(d pluginapi.UsageDetail) (read, write int64) {
-	read = d.CacheReadTokens
-	if read == 0 {
+	read, write = d.CacheReadTokens, d.CacheCreationTokens
+	if read == 0 && write == 0 && d.CachedTokens > 0 {
 		read = d.CachedTokens
 	}
-	return read, d.CacheCreationTokens
+	return read, write
 }
 
 func expensiveCacheWrite(read, write int64) bool {
@@ -343,9 +346,9 @@ func estimatePingUnits(item session) int64 {
 // recordUsage attributes one upstream result to the account CPA actually
 // used (rec.AuthID / rec.AuthIndex). Every account keeps its own window,
 // calibration and cool-down, so one exhausted account never trips another.
-func recordUsage(rec pluginapi.UsageRecord) {
+func recordUsage(rec pluginapi.UsageRecord) (keepalive bool) {
 	if !isClaudeUpstream(rec.Provider, rec.Model) && !isClaudeUpstream("", rec.Model) {
-		return
+		return false
 	}
 	now := rec.RequestedAt
 	if now.IsZero() {
@@ -365,6 +368,7 @@ func recordUsage(rec pluginapi.UsageRecord) {
 	// Only a keepalive in flight on this same account and model can own this
 	// record; a chat on another account is never mistaken for one.
 	keep := keepaliveInFlight[keepaliveSlot(l.Key, rec.Model)] > 0
+	keepalive = keep
 	sample.Keepalive = keep
 	appendQuotaSampleLocked(l, sample)
 	if sample.HeaderOK {
@@ -442,6 +446,7 @@ func recordUsage(rec pluginapi.UsageRecord) {
 			item.LastChatUnits = units
 		}
 	}
+	return
 }
 
 func keepaliveSlot(accountKey, model string) string {

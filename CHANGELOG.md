@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.5 (2026-11-21)
+
+Observation build: diagnostics for missing session titles, and per-session token usage. Built against the CLIProxyAPI **v8.0.80** plugin SDK (still registers plugin schema 5, so it loads on any v8 host that accepts schema 5).
+
+- Status page section 「诊断」: the last 50 Claude requests and title replies the plugin saw. Each request records User-Agent, `X-App`, whether `X-Claude-Code-Session-Id` and `metadata.user_id` carry a session id, which key the session got (`sid` or content hash), whether it is Claude Code's title request (or another title-like prompt), compact detection (summary / continuation / continuation hidden past the 8000-char scan), subagent or helper class, model, message/tool/cache_control counts, cache TTL, relevant `anthropic-beta` flags, any `x-claude-code-request-class` / `auxiliary-type` / `agent-type` headers, and a 40-character prompt preview. Each title reply records how it ended (applied / parsed empty / no text / no sid / no `message_stop`) and the SSE event, delta and content-block types seen. Nothing secret and no prompt body is stored. Title handling itself is unchanged.
+- New config `diag_log` (default true): also writes one `claude-cache-keepalive diag:` line per entry to the CPA log. The 「诊断」 section has a switch; the choice is saved in the settings file.
+- Session rows show a second line: context in use (input + cache read + cache write of the latest main-thread turn) against the model's window, input, output, cache read and cache write tokens with their share, and Claude Code's working directory. Totals come from CPA's own `SessionID` on each usage record (`claude:<sid>`; subagents `claude:<sid>:agent:<id>` roll into their session and are counted separately in the tooltip). Keepalive pings are excluded. On v8.0.80 hosts the tooltip also shows 5m / 1h cache writes. Saved to `claude-cache-keepalive.usage.json` next to the settings file (at most 500 sessions, 30 days).
+- Fix: weighted quota units subtracted cache tokens from `input_tokens` a second time; CPA's `InputTokens` already excludes cache reads and writes.
+- Fix: a full cache miss could be counted as a cache read, because CPA fills `CachedTokens` with the cache write when nothing was read. `CachedTokens` is now only a fallback when neither split field is set.
+- Keepalive replies now keep raw `input_tokens`, matching CPA usage records.
+
 ## 0.9.4 (2026-11-11)
 
 - Keepalive now turns itself off the moment a session is compacted. When Claude Code's `/compact` (or auto-compact) summary request passes through CPA, that session's keepalive switches off and the status page shows "压缩后已自动关闭". No later message is needed, so "compact now, come back in a few hours" works. The summary request does not replace the keepalive snapshot. Turning keepalive back on afterwards sticks until the next compaction.
