@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1 (2026-11-28)
+
+- The status page reuses the Management Key the CPA panel remembers on the same site (`cli-proxy-auth`, both the current `enc::v2` and the older `enc::v1` storage). Opened inside the panel after logging in with "remember password", it needs no prompt.
+- A key typed by hand is saved in this browser (`localStorage`), so it is asked for once, not on every reload. A rejected key is cleared and the prompt says why; a CPA failed-login ban is shown as such.
+- The page sends no management request until it has a key. Before, an open page without a key sent a failing request every 15 seconds, and CPA counts each one toward its five-failures, 30-minute ban.
+
 ## 0.12.0 (2026-11-28)
 
 Merge of YHonc/cpa-cache-keep 0.11.0 (the fork the official plugin store lists) into our 0.9.5 line. Our architecture stays: keepalive through `host.model.execute` with the session's account pinned, multi-account ledgers, diagnostics and per-session usage. From YHonc we take the security model and a few request-parsing improvements, not the HTTP replay path.

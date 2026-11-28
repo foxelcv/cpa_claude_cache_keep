@@ -44,7 +44,7 @@ jobs:
           mkdir -p dist
           go build -buildvcs=false -buildmode=c-shared -o "dist/claude-cache-keepalive.$LIB_EXT" .
           python scripts/check-native.py --library "dist/claude-cache-keepalive.$LIB_EXT"
-          python scripts/package-release.py --library "dist/claude-cache-keepalive.$LIB_EXT" --version 0.12.0 --goos "$TARGET_OS" --goarch "$TARGET_ARCH"
+          python scripts/package-release.py --library "dist/claude-cache-keepalive.$LIB_EXT" --version 0.12.1 --goos "$TARGET_OS" --goarch "$TARGET_ARCH"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.goos }}-${{ matrix.goarch }}

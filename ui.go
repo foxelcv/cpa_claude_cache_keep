@@ -1011,6 +1011,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
   .times span{margin-right:8px}
 }
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+#cck-auth{border:1px solid var(--line,#ddd);border-radius:12px;padding:18px 20px;max-width:420px;background:var(--card,#fff);color:inherit}#cck-auth h2{margin:0 0 8px;font-size:16px}#cck-auth p{font-size:13px;margin:0 0 10px;opacity:.85}#cck-auth input{width:100%;box-sizing:border-box;padding:8px 10px;margin-bottom:10px;border:1px solid var(--line,#ccc);border-radius:8px;background:transparent;color:inherit}.cck-auth-err{color:#c0392b;opacity:1!important}.cck-loading{padding:24px;opacity:.7}
 </style>
 </head>
 <body>
@@ -1206,7 +1207,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
     </form>
   </div>
 </main>
-<dialog id="cck-auth"><form method="dialog"><h2>连接管理接口</h2><p>此页面的数据和操作需要 CPA Management Key。密钥只保存在本页内存中，刷新后需重新输入。</p><input id="cck-key" type="password" autocomplete="off" placeholder="CPA Management Key" aria-label="CPA Management Key"><div class="settings-foot"><button class="btn sm primary" value="ok" type="submit">连接</button></div></form></dialog>
+<dialog id="cck-auth"><form method="dialog"><h2>连接管理接口</h2><p>此页面的数据和操作需要 CPA 管理密钥（登录 CPA 面板用的那个）。在面板里登录并勾选记住密码后会自动读取；手动输入一次后会保存在这个浏览器里。</p><p id="cck-auth-msg" class="cck-auth-err" hidden></p><input id="cck-key" type="password" autocomplete="off" placeholder="CPA Management Key" aria-label="CPA Management Key"><div class="settings-foot"><button class="btn sm primary" value="ok" type="submit">连接</button></div></form></dialog>
 <div class="toast" id="cck-toast" role="status" aria-atomic="true"></div>
 <script>
 ` + statusJS + `
@@ -1361,25 +1362,52 @@ const statusJS = `
       .then(function(){ inflight=null; var b=$('#cck-refresh'); if(b) b.classList.remove('busy'); });
     return inflight;
   }
-  /* Reads and writes go to CPA's authenticated management routes. Inside the
-     panel the plugin-host proxy carries the session; opened directly, the page
-     asks for the Management Key and keeps it only in memory. Writes are POST
-     and are never replayed by navigation: a ping may already have been sent. */
-  var mkey='', authOpen=false;
+  /* Reads and writes go to CPA's authenticated management routes (Bearer
+     Management Key). The key comes, in order, from: this page's own saved key,
+     the key the CPA panel remembers on this origin (cli-proxy-auth, enc::v2 or
+     enc::v1), or a one-time prompt that is then saved in this browser. No
+     request is sent without a key, so idle pages never count toward CPA's
+     failed-login ban. Writes are POST and are never replayed by navigation. */
+  var KEY_STORE='cck-mkey', mkey='', authOpen=false;
   var hostedPrefix=location.pathname.indexOf('/api/v1/plugin-host/')>=0?location.pathname.split('/api/v1/plugin-host/')[0]+'/api/v1/plugin-host':'';
   var mbase=hostedPrefix+'/v0/management/plugins/claude-cache-keepalive';
-  function askKey(){
+  function panelKey(){
+    try{
+      var raw=localStorage.getItem('cli-proxy-auth'); if(!raw) return '';
+      var salt='cli-proxy-api-webui::secure-storage|'+location.host, pre=null;
+      if(raw.indexOf('enc::v2::')===0) pre='enc::v2::';
+      else if(raw.indexOf('enc::v1::')===0){ pre='enc::v1::'; salt+='|'+navigator.userAgent; }
+      if(pre){
+        var data=atob(raw.slice(pre.length)), mask=new TextEncoder().encode(salt), bytes=new Uint8Array(data.length);
+        for(var i=0;i<data.length;i++) bytes[i]=data.charCodeAt(i)^mask[i%mask.length];
+        raw=new TextDecoder().decode(bytes);
+      }
+      var o=JSON.parse(raw); o=o&&o.state?o.state:o;
+      return o&&typeof o.managementKey==='string'?o.managementKey.trim():'';
+    }catch(e){ return ''; }
+  }
+  function savedKey(){ try{ return localStorage.getItem(KEY_STORE)||''; }catch(e){ return ''; } }
+  function askKey(msg){
     var d=document.getElementById('cck-auth'); if(!d||authOpen) return; authOpen=true;
+    var m=document.getElementById('cck-auth-msg'); if(m){ m.textContent=msg||''; m.hidden=!msg; }
     d.addEventListener('close',function once(){ d.removeEventListener('close',once); authOpen=false;
-      var k=document.getElementById('cck-key'); mkey=(k.value||'').trim(); k.value=''; if(mkey) refresh(); });
+      var k=document.getElementById('cck-key'); var v=(k.value||'').trim(); k.value='';
+      if(v){ mkey=v; try{ localStorage.setItem(KEY_STORE,v); }catch(e){} refresh(); } });
     if(d.showModal) d.showModal(); else d.setAttribute('open','');
   }
   function mfetch(path,params){
-    var h={}; if(mkey) h.Authorization='Bearer '+mkey;
+    if(!mkey) mkey=savedKey()||panelKey();
+    if(!mkey){ askKey(''); var e0=new Error('需要管理密钥'); e0.auth=true; return Promise.reject(e0); }
+    var h={Authorization:'Bearer '+mkey};
     var opt={credentials:'same-origin',cache:'no-store',headers:h};
     if(params){ opt.method='POST'; h['Content-Type']='application/json'; opt.body=JSON.stringify({params:params}); }
     return fetch(mbase+path,opt).then(function(r){
-      if(r.status===401||r.status===403){ askKey(); var e=new Error('需要管理密钥'); e.auth=true; throw e; }
+      if(r.status===401||r.status===403){
+        var bad=mkey; mkey=''; try{ if(localStorage.getItem(KEY_STORE)===bad) localStorage.removeItem(KEY_STORE); }catch(e){}
+        return r.text().catch(function(){ return ''; }).then(function(t){
+          var msg=r.status===403&&/banned/i.test(t)?'CPA 因多次密钥错误临时封禁了这个来源，请稍后再试。':'CPA 拒绝了这个管理密钥，请重新输入。';
+          askKey(msg); var e=new Error('需要管理密钥'); e.auth=true; throw e; });
+      }
       return r;
     });
   }

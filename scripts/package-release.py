@@ -6,7 +6,7 @@ import zipfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--library', required=True, type=pathlib.Path)
-parser.add_argument('--version', default='0.12.0')
+parser.add_argument('--version', default='0.12.1')
 parser.add_argument('--goos',choices=['darwin','linux','windows'],default='linux')
 parser.add_argument('--goarch',choices=['amd64','arm64'],default='amd64')
 parser.add_argument('--output', default='dist/release', type=pathlib.Path)

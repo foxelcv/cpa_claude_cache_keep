@@ -208,6 +208,12 @@ func TestPageScriptNeverReplaysWrites(t *testing.T) {
 	if !strings.Contains(html, "opt.method='POST'") || !strings.Contains(html, "/v0/management/plugins/claude-cache-keepalive") {
 		t.Fatal("page writes must POST to the authenticated management route")
 	}
+	if !strings.Contains(html, "localStorage.getItem('cli-proxy-auth')") || !strings.Contains(html, "enc::v2::") {
+		t.Fatal("page should reuse the key the CPA panel remembers")
+	}
+	if !strings.Contains(html, "if(!mkey){ askKey('')") {
+		t.Fatal("page must not call the management API without a key")
+	}
 }
 
 func TestSettingsSavesAreAtomicAndOrdered(t *testing.T) {

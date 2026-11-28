@@ -115,7 +115,7 @@ Status page:
 /v0/resource/plugins/claude-cache-keepalive/status
 ```
 
-Since 0.12.0 that address is only a static shell with no session data. The page reads `GET /v0/management/plugins/claude-cache-keepalive/view` and sends actions as `POST /v0/management/plugins/claude-cache-keepalive/actions`, both behind CPA's Management Key. Inside the CPA panel the panel session is used; opened on its own, the page asks for the Management Key and keeps it only in page memory.
+Since 0.12.0 that address is only a static shell with no session data. The page reads `GET /v0/management/plugins/claude-cache-keepalive/view` and sends actions as `POST /v0/management/plugins/claude-cache-keepalive/actions`, both behind CPA's Management Key. The page reuses the Management Key the CPA panel remembers on the same site; otherwise it asks once and saves the key in this browser.
 
 ### 5-hour quota
 
@@ -263,7 +263,7 @@ plugins:
 /v0/resource/plugins/claude-cache-keepalive/status
 ```
 
-0.12.0 起这个地址只是一个不含会话数据的空壳。页面通过 `GET /v0/management/plugins/claude-cache-keepalive/view` 读数据，操作走 `POST /v0/management/plugins/claude-cache-keepalive/actions`，两者都要 CPA 管理密钥。在 CPA 面板里打开时沿用面板登录；单独打开时页面会要求输入管理密钥，只存在页面内存里。
+0.12.0 起这个地址只是一个不含会话数据的空壳。页面通过 `GET /v0/management/plugins/claude-cache-keepalive/view` 读数据，操作走 `POST /v0/management/plugins/claude-cache-keepalive/actions`，两者都要 CPA 管理密钥。页面会自动读取 CPA 面板在同一站点记住的管理密钥；读不到时只问一次，之后保存在这个浏览器里。
 
 ### 5 小时额度
 
