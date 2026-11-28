@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.2 (2026-11-28)
+
+- Account emails show again behind Cloudflare. The management view is now sent as `text/plain` (the page still parses it as HTML), so Cloudflare's email obfuscation no longer turns every address into `[email protected]`.
+
 ## 0.12.1 (2026-11-28)
 
 - The status page reuses the Management Key the CPA panel remembers on the same site (`cli-proxy-auth`, both the current `enc::v2` and the older `enc::v1` storage). Opened inside the panel after logging in with "remember password", it needs no prompt.

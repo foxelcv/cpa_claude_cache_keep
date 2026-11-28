@@ -72,7 +72,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.12.1"
+	pluginVersion = "0.12.2"
 )
 
 type envelope struct {
@@ -489,7 +489,7 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		if !methodIs(req.Method, http.MethodGet) {
 			return textResponse(http.StatusMethodNotAllowed, "method not allowed")
 		}
-		return htmlResponse(renderStatusHTML())
+		return viewResponse(renderStatusHTML())
 	case managementActionsPath:
 		if !methodIs(req.Method, http.MethodPost) {
 			return textResponse(http.StatusMethodNotAllowed, "method not allowed")
@@ -499,7 +499,7 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 			return textResponse(http.StatusBadRequest, err.Error())
 		}
 		applyPageActions(q)
-		return htmlResponse(renderStatusHTML())
+		return viewResponse(renderStatusHTML())
 	}
 	// Anything else is the public resource page (/v0/resource/plugins/<id>/status).
 	// It is a static shell: no session data, and the query string is ignored,
@@ -636,6 +636,22 @@ func htmlResponse(body string) ([]byte, error) {
 		"Headers": http.Header{
 			"Content-Type":  []string{"text/html; charset=utf-8"},
 			"Cache-Control": []string{"no-store"},
+		},
+		"Body": []byte(body),
+	})
+}
+
+// viewResponse carries the rendered page for the script to patch in. It is
+// sent as text/plain so edge proxies do not rewrite it: Cloudflare's email
+// obfuscation replaces every address in a text/html body with
+// "[email protected]", which hid the account emails.
+func viewResponse(body string) ([]byte, error) {
+	return okEnvelope(map[string]any{
+		"StatusCode": http.StatusOK,
+		"Headers": http.Header{
+			"Content-Type":           []string{"text/plain; charset=utf-8"},
+			"Cache-Control":          []string{"no-store"},
+			"X-Content-Type-Options": []string{"nosniff"},
 		},
 		"Body": []byte(body),
 	})
