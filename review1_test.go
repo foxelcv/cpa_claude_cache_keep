@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -115,43 +117,86 @@ func TestSnapshotWithoutResetExpiresWithItsWindow(t *testing.T) {
 	}
 }
 
-func TestStatusWritesNeedPageHeader(t *testing.T) {
+func TestPublicStatusIsStaticAndReadOnly(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
-	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, claudeBody("改名", "sys"), "auth-a", "1")
+	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, claudeBody("机密会话标题", "sys"), "auth-a", "1")
 	id := listSessions()[0].ID
-	call := func(h http.Header) int {
-		raw, _ := json.Marshal(pluginapi.ManagementRequest{Headers: h, Path: "/status", Query: map[string][]string{"rename": {id}, "name": {"x"}}})
+	call := func(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
+		raw, _ := json.Marshal(req)
 		resp, err := handleStatusRequest(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var env envelope
 		_ = json.Unmarshal(resp, &env)
-		var out struct{ StatusCode int }
+		var out pluginapi.ManagementResponse
 		_ = json.Unmarshal(env.Result, &out)
-		return out.StatusCode
+		return out
 	}
-	if got := call(nil); got != http.StatusForbidden {
-		t.Fatalf("plain link must be refused, got %d", got)
+	resource := "/v0/resource/plugins/claude-cache-keepalive/status"
+	plain := call(pluginapi.ManagementRequest{Method: http.MethodGet, Path: resource})
+	if plain.StatusCode != http.StatusOK {
+		t.Fatalf("resource page status %d", plain.StatusCode)
 	}
-	cross := pageActionHeaders()
-	cross.Set("Sec-Fetch-Site", "cross-site")
-	if got := call(cross); got != http.StatusForbidden {
-		t.Fatalf("cross-site must be refused, got %d", got)
+	for _, leak := range []string{"机密会话标题", id} {
+		if strings.Contains(string(plain.Body), leak) {
+			t.Fatalf("public page leaks session data %q", leak)
+		}
 	}
-	if listSessions()[0].CustomLabel {
-		t.Fatal("refused write must not change anything")
+	// Old-style GET writes, even with the old page header, change nothing.
+	h := http.Header{"X-Cck-Action": []string{"1"}, "Sec-Fetch-Site": []string{"same-origin"}}
+	evil := call(pluginapi.ManagementRequest{Method: http.MethodGet, Path: resource, Headers: h,
+		Query: map[string][]string{"rename": {id}, "name": {"x"}, "forget": {id}}})
+	if string(evil.Body) != string(plain.Body) {
+		t.Fatal("query string must not change the public page")
 	}
-	same := pageActionHeaders()
-	same.Set("Sec-Fetch-Site", "same-origin")
-	if got := call(same); got != http.StatusSeeOther {
-		t.Fatalf("page write should pass, got %d", got)
+	if len(listSessions()) != 1 || listSessions()[0].CustomLabel {
+		t.Fatal("public GET must not change anything")
 	}
-	raw, _ := json.Marshal(pluginapi.ManagementRequest{Path: "/status"})
-	resp, _ := handleStatusRequest(raw)
-	if !strings.Contains(string(resp), `"StatusCode":200`) {
-		t.Fatal("plain GET of the page must still work")
+	if got := call(pluginapi.ManagementRequest{Method: http.MethodPost, Path: resource}); got.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST to resource must be refused, got %d", got.StatusCode)
+	}
+	// The actions route is POST only and rejects unknown keys.
+	if got := call(pluginapi.ManagementRequest{Method: http.MethodGet, Path: managementActionsPath}); got.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET actions must be refused, got %d", got.StatusCode)
+	}
+	bad, _ := json.Marshal(map[string]any{"params": map[string]string{"evil": "1"}})
+	if got := call(pluginapi.ManagementRequest{Method: http.MethodPost, Path: managementActionsPath, Body: bad}); got.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown key must be refused, got %d", got.StatusCode)
+	}
+	// Authenticated view carries the data; authenticated action applies.
+	view := call(pluginapi.ManagementRequest{Method: http.MethodGet, Path: managementViewPath})
+	if view.StatusCode != http.StatusOK || !strings.Contains(string(view.Body), "机密会话标题") {
+		t.Fatal("management view should render sessions")
+	}
+	if got := call(actionRequest(url.Values{"rename": {id}, "name": {"x"}})); got.StatusCode != http.StatusOK || !listSessions()[0].CustomLabel {
+		t.Fatalf("management action should apply, got %d", got.StatusCode)
+	}
+}
+
+func TestManagementRegistersAuthenticatedRoutes(t *testing.T) {
+	raw, err := handleMethod(pluginabi.MethodManagementRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	_ = json.Unmarshal(raw, &env)
+	var reg struct {
+		Routes    []map[string]string `json:"routes"`
+		Resources []map[string]string `json:"resources"`
+	}
+	_ = json.Unmarshal(env.Result, &reg)
+	if len(reg.Routes) != 2 || reg.Routes[0]["Path"] != managementViewPath || reg.Routes[1]["Path"] != managementActionsPath {
+		t.Fatalf("routes %+v", reg.Routes)
+	}
+	for _, r := range reg.Routes {
+		if r["Menu"] != "" {
+			t.Fatal("management routes must not declare Menu (that would expose them as resources)")
+		}
+	}
+	if len(reg.Resources) != 1 || reg.Resources[0]["Path"] != "/status" {
+		t.Fatalf("resources %+v", reg.Resources)
 	}
 }
 
@@ -160,8 +205,8 @@ func TestPageScriptNeverReplaysWrites(t *testing.T) {
 	if strings.Contains(html, "location.assign") {
 		t.Fatal("a failed write must not be replayed by navigation")
 	}
-	if !strings.Contains(html, "'X-CCK-Action':'1'") {
-		t.Fatal("page writes must carry the action header")
+	if !strings.Contains(html, "opt.method='POST'") || !strings.Contains(html, "/v0/management/plugins/claude-cache-keepalive") {
+		t.Fatal("page writes must POST to the authenticated management route")
 	}
 }
 

@@ -83,10 +83,7 @@ func TestHandleStatusStopRedirects(t *testing.T) {
 	persistSettings = true
 	mu.Unlock()
 
-	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
-		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
-		Query: url.Values{"stop": {"92"}},
-	})
+	raw, err := json.Marshal(actionRequest(url.Values{"stop": {"92"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +99,7 @@ func TestHandleStatusStopRedirects(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
 	snap := currentBudget(time.Now())
@@ -120,10 +117,7 @@ func TestHandleStatusGuardRedirects(t *testing.T) {
 	persistSettings = true
 	mu.Unlock()
 
-	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
-		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
-		Query: url.Values{"guard": {"0"}},
-	})
+	raw, err := json.Marshal(actionRequest(url.Values{"guard": {"0"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +133,7 @@ func TestHandleStatusGuardRedirects(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
 	if currentBudget(time.Now()).GuardChat {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0 (2026-11-28)
+
+Merge of YHonc/cpa-cache-keep 0.11.0 (the fork the official plugin store lists) into our 0.9.5 line. Our architecture stays: keepalive through `host.model.execute` with the session's account pinned, multi-account ledgers, diagnostics and per-session usage. From YHonc we take the security model and a few request-parsing improvements, not the HTTP replay path.
+
+- Security (store audit router-for-me/CLIProxyAPI-Plugins-Store#345): the public resource page `/v0/resource/plugins/claude-cache-keepalive/status` is now a static shell with no session data, and its query string is ignored. Before this, anyone who could reach the CPA port could read the session list and change state with GET parameters, guarded only by a header a script can set.
+- The page loads its data from `GET /v0/management/plugins/claude-cache-keepalive/view` and sends every action as `POST /v0/management/plugins/claude-cache-keepalive/actions` with `{"params":{...}}`. CPA checks the Management Key on both routes before the plugin sees them; unknown parameters are refused. Inside the CPA panel the plugin-host proxy carries the session; opened directly, the page asks for the Management Key and keeps it only in memory.
+- Cache TTL is read from structured `cache_control` blocks only (from YHonc): a quoted example in a prompt no longer counts, and requests mixing 1h and 5m show as `mixed`.
+- Session ids: Claude Code's `X-Claude-Code-Session-Id` and `metadata.session_id` still win; `Session_id` / `X-Session-Id` / `X-Codex-Session-Id` headers and the `session_id` inside a JSON `metadata.user_id` are now used as fallbacks (from YHonc), so fewer sessions fall back to the content hash.
+- Model names containing claude/opus/sonnet/haiku/fable count as Claude upstream even when the target format says otherwise (from YHonc).
+- Responses-API (`input`) bodies get a fallback name from their first user text (from YHonc). They are still not keepalive candidates.
+- Not taken from YHonc: replaying captured requests over HTTP, saving request snapshots (with client credentials) to `claude-cache-keepalive.sessions.json`, the single-account static UI, and the 16-session default (stays 8).
+- Five-platform release workflow, packager and native ABI check from YHonc, adapted to the new routes.
+
 ## 0.9.5 (2026-11-21)
 
 Observation build: diagnostics for missing session titles, and per-session token usage. Built against the CLIProxyAPI **v8.0.80** plugin SDK (still registers plugin schema 5, so it loads on any v8 host that accepts schema 5).
@@ -46,3 +59,12 @@ Multi-account release. Needs a CPA host at plugin schema 5 or newer; account ste
 ## 0.8.12
 
 - Show 7-day quota on the status page and acknowledge LINUX DO.
+## YHonc 0.11.0 (upstream, merged above)
+
+- `/status` 改为固定静态资源，完全移除会话数据注入和基于 GET 查询参数的状态变更。
+- 状态查询迁移至认证的 GET management API，所有操作迁移至认证的 POST management API。
+- OMC 使用已登录的 plugin-host 代理；原生页面通过仅保存在内存中的 Management Key 连接。
+- 认证失败停止自动轮询，避免重复错误请求。
+- 增加五平台原生构建、测试、动态库加载和统一 Release 打包流程。
+- 修复商店审核 #345 提出的资源路由与发布平台问题，采用新版本重新提交。
+

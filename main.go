@@ -56,9 +56,11 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -70,7 +72,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.9.5"
+	pluginVersion = "0.12.0"
 )
 
 type envelope struct {
@@ -222,6 +224,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(map[string]any{})
 	case pluginabi.MethodManagementRegister:
 		return okEnvelope(map[string]any{
+			"routes": []map[string]string{
+				{"Method": http.MethodGet, "Path": managementViewPath},
+				{"Method": http.MethodPost, "Path": managementActionsPath},
+			},
 			"resources": []map[string]string{{
 				"Path":        "/status",
 				"Menu":        "缓存保活",
@@ -473,33 +479,55 @@ func refreshAndSync() {
 func handleStatusRequest(raw []byte) ([]byte, error) {
 	var req pluginapi.ManagementRequest
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &req)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return textResponse(http.StatusBadRequest, "invalid request")
+		}
 	}
-	if queryHasWrite(req.Query) && !pageActionAllowed(req.Headers) {
-		return okEnvelope(map[string]any{
-			"StatusCode": http.StatusForbidden,
-			"Headers": http.Header{
-				"Content-Type":  []string{"text/plain; charset=utf-8"},
-				"Cache-Control": []string{"no-store"},
-			},
-			"Body": []byte("forbidden: page actions must come from the status page"),
-		})
+	switch strings.TrimRight(strings.TrimSpace(req.Path), "/") {
+	case managementViewPath:
+		// CPA authenticates /v0/management routes before the plugin sees them.
+		if !methodIs(req.Method, http.MethodGet) {
+			return textResponse(http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return htmlResponse(renderStatusHTML())
+	case managementActionsPath:
+		if !methodIs(req.Method, http.MethodPost) {
+			return textResponse(http.StatusMethodNotAllowed, "method not allowed")
+		}
+		q, err := parseActionBody(req.Body)
+		if err != nil {
+			return textResponse(http.StatusBadRequest, err.Error())
+		}
+		applyPageActions(q)
+		return htmlResponse(renderStatusHTML())
 	}
+	// Anything else is the public resource page (/v0/resource/plugins/<id>/status).
+	// It is a static shell: no session data, and the query string is ignored,
+	// so no state can be read or changed without the management key.
+	if !methodIs(req.Method, http.MethodGet) {
+		return textResponse(http.StatusMethodNotAllowed, "method not allowed")
+	}
+	return htmlResponse(renderShellHTML())
+}
+
+// applyPageActions applies the status page's writes. It only runs behind the
+// authenticated management actions route.
+func applyPageActions(q map[string][]string) bool {
 	redirect := false
-	if id := sanitizeSessionID(queryGet(req.Query, "toggle")); id != "" {
-		on := queryGet(req.Query, "on")
+	if id := sanitizeSessionID(queryGet(q, "toggle")); id != "" {
+		on := queryGet(q, "on")
 		setSessionEnabled(id, on != "0")
 		redirect = true
 	}
-	if id := sanitizeSessionID(queryGet(req.Query, "forget")); id != "" {
+	if id := sanitizeSessionID(queryGet(q, "forget")); id != "" {
 		forgetSession(id)
 		redirect = true
 	}
-	if id := sanitizeSessionID(queryGet(req.Query, "rename")); id != "" {
-		renameSession(id, queryGet(req.Query, "name"))
+	if id := sanitizeSessionID(queryGet(q, "rename")); id != "" {
+		renameSession(id, queryGet(q, "name"))
 		redirect = true
 	}
-	if id := sanitizeSessionID(queryGet(req.Query, "ping")); id != "" {
+	if id := sanitizeSessionID(queryGet(q, "ping")); id != "" {
 		if err := pingSessionNow(id); err != nil {
 			_ = hostLog(fmt.Sprintf("claude-cache-keepalive manual ping failed: %s", err.Error()))
 		} else {
@@ -507,25 +535,25 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		}
 		redirect = true
 	}
-	if stop, ok := parseStopQuery(queryGet(req.Query, "stop")); ok {
+	if stop, ok := parseStopQuery(queryGet(q, "stop")); ok {
 		setStopPercent(stop)
 		redirect = true
 	}
-	if on, ok := parseGuardQuery(queryGet(req.Query, "guard")); ok {
+	if on, ok := parseGuardQuery(queryGet(q, "guard")); ok {
 		setGuardChat(on)
 		redirect = true
 	}
-	if key, ok := knownAccountKey(queryGet(req.Query, "bulk")); ok {
-		n := setAccountSessionsEnabled(key, queryGet(req.Query, "on") != "0")
+	if key, ok := knownAccountKey(queryGet(q, "bulk")); ok {
+		n := setAccountSessionsEnabled(key, queryGet(q, "on") != "0")
 		_ = hostLog(fmt.Sprintf("claude-cache-keepalive bulk toggle: %d sessions", n))
 		redirect = true
 	}
-	if patch, any := parseDefaultsPatch(req.Query); any {
+	if patch, any := parseDefaultsPatch(q); any {
 		setDefaultSettings(patch)
 		go syncRoutingPolicies(time.Now())
 		redirect = true
 	}
-	switch queryGet(req.Query, "diag_log") {
+	switch queryGet(q, "diag_log") {
 	case "1":
 		setDiagLog(true)
 		redirect = true
@@ -533,60 +561,84 @@ func handleStatusRequest(raw []byte) ([]byte, error) {
 		setDiagLog(false)
 		redirect = true
 	}
-	if key, ok := knownAccountKey(queryGet(req.Query, "account")); ok {
-		if queryGet(req.Query, "acc_reset") == "1" {
+	if key, ok := knownAccountKey(queryGet(q, "account")); ok {
+		if queryGet(q, "acc_reset") == "1" {
 			clearAccountSettings(key)
 			go syncRoutingPolicies(time.Now())
-		} else if patch, any := parseAccountPatch(req.Query); any {
+		} else if patch, any := parseAccountPatch(q); any {
 			setAccountSettings(key, patch)
 			go syncRoutingPolicies(time.Now())
 		}
 		redirect = true
 	}
-	if redirect && strings.TrimSpace(req.Path) != "" {
-		return okEnvelope(map[string]any{
-			"StatusCode": http.StatusSeeOther,
-			"Headers":    http.Header{"Location": []string{req.Path}},
-			"Body":       []byte{},
-		})
+	return redirect
+}
+
+const (
+	managementBase        = "/v0/management/plugins/" + pluginID
+	managementViewPath    = managementBase + "/view"
+	managementActionsPath = managementBase + "/actions"
+)
+
+// actionKeys are the only parameters the actions route accepts.
+var actionKeys = map[string]bool{
+	"toggle": true, "on": true, "forget": true, "rename": true, "name": true, "ping": true,
+	"bulk": true, "account": true, "acc_stop": true, "acc_guard": true, "acc_auto": true, "acc_reset": true,
+	"def_stop": true, "def_guard": true, "def_auto": true, "stop": true, "guard": true, "diag_log": true,
+}
+
+type actionBody struct {
+	Params map[string]string `json:"params"`
+}
+
+func parseActionBody(body []byte) (url.Values, error) {
+	if len(body) > 64<<10 {
+		return nil, fmt.Errorf("body too large")
 	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	var in actionBody
+	if err := dec.Decode(&in); err != nil {
+		return nil, fmt.Errorf("invalid action JSON")
+	}
+	if len(in.Params) == 0 {
+		return nil, fmt.Errorf("params missing")
+	}
+	q := url.Values{}
+	for k, v := range in.Params {
+		if !actionKeys[k] {
+			return nil, fmt.Errorf("unknown parameter: %s", k)
+		}
+		q.Set(k, v)
+	}
+	return q, nil
+}
+
+func methodIs(got, want string) bool {
+	got = strings.ToUpper(strings.TrimSpace(got))
+	return got == want || (got == "" && want == http.MethodGet)
+}
+
+func textResponse(status int, msg string) ([]byte, error) {
+	return okEnvelope(map[string]any{
+		"StatusCode": status,
+		"Headers": http.Header{
+			"Content-Type":  []string{"text/plain; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
+		},
+		"Body": []byte(msg),
+	})
+}
+
+func htmlResponse(body string) ([]byte, error) {
 	return okEnvelope(map[string]any{
 		"StatusCode": http.StatusOK,
 		"Headers": http.Header{
 			"Content-Type":  []string{"text/html; charset=utf-8"},
 			"Cache-Control": []string{"no-store"},
 		},
-		"Body": []byte(renderStatusHTML()),
+		"Body": []byte(body),
 	})
-}
-
-// pageActionHeader marks a write sent by the status page's own script. CPA
-// serves plugin resources as unauthenticated GET only, so writes cannot be
-// POST; a custom header still stops plain links, image tags and cross-site
-// forms, and Sec-Fetch-Site rejects cross-site browser requests outright.
-const pageActionHeader = "X-Cck-Action"
-
-var writeQueryKeys = []string{"toggle", "forget", "rename", "ping", "stop", "guard", "bulk", "account", "def_stop", "def_guard", "def_auto", "diag_log"}
-
-func queryHasWrite(query map[string][]string) bool {
-	for _, k := range writeQueryKeys {
-		if _, ok := query[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func pageActionAllowed(headers http.Header) bool {
-	if strings.TrimSpace(headers.Get(pageActionHeader)) != "1" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(headers.Get("Sec-Fetch-Site"))) {
-	case "", "same-origin", "none":
-		return true
-	default:
-		return false
-	}
 }
 
 // knownAccountKey accepts only accounts the plugin has already seen, so a

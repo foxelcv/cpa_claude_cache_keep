@@ -308,7 +308,7 @@ func TestPingOnceSkipsAccountWithAutoOff(t *testing.T) {
 
 func managementCall(t *testing.T, q url.Values) pluginapi.ManagementResponse {
 	t.Helper()
-	raw, _ := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(), Path: "/status", Query: q})
+	raw, _ := json.Marshal(actionRequest(q))
 	resp, err := handleStatusRequest(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +326,7 @@ func TestBulkEndpointTogglesOnlyThatAccount(t *testing.T) {
 	dueOwnedSession(t, "auth-a", "1", "A 会话")
 	dueOwnedSession(t, "auth-b", "2", "B 会话")
 	out := managementCall(t, url.Values{"bulk": {"auth-a"}, "on": {"0"}})
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
 	for _, item := range listSessions() {

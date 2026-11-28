@@ -115,6 +115,8 @@ Status page:
 /v0/resource/plugins/claude-cache-keepalive/status
 ```
 
+Since 0.12.0 that address is only a static shell with no session data. The page reads `GET /v0/management/plugins/claude-cache-keepalive/view` and sends actions as `POST /v0/management/plugins/claude-cache-keepalive/actions`, both behind CPA's Management Key. Inside the CPA panel the panel session is used; opened on its own, the page asks for the Management Key and keeps it only in page memory.
+
 ### 5-hour quota
 
 The plugin never probes Anthropic for quota. It only reads response headers that already came back: `Anthropic-Ratelimit-Unified-5h-Utilization`, `Status`, and `Reset`. The top **7 天已用** card uses the matching `7d` headers.
@@ -260,6 +262,8 @@ plugins:
 ```text
 /v0/resource/plugins/claude-cache-keepalive/status
 ```
+
+0.12.0 起这个地址只是一个不含会话数据的空壳。页面通过 `GET /v0/management/plugins/claude-cache-keepalive/view` 读数据，操作走 `POST /v0/management/plugins/claude-cache-keepalive/actions`，两者都要 CPA 管理密钥。在 CPA 面板里打开时沿用面板登录；单独打开时页面会要求输入管理密钥，只存在页面内存里。
 
 ### 5 小时额度
 

@@ -186,6 +186,18 @@ func renderStatusHTML() string {
 	return buf.String()
 }
 
+// renderShellHTML is the public resource page: the same page chrome with an
+// empty view. The script fills it from the authenticated management route.
+func renderShellHTML() string {
+	page := renderStatusHTML()
+	start := strings.Index(page, `<main id="view">`)
+	end := strings.Index(page, `</main>`)
+	if start < 0 || end < start {
+		return `<!doctype html><meta charset="utf-8"><title>缓存保活</title><p>页面渲染失败</p>`
+	}
+	return page[:start] + `<main id="view" data-shell="1"><p class="cck-loading">正在连接管理接口…</p></main>` + page[end+len(`</main>`):]
+}
+
 func isoTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -1194,6 +1206,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
     </form>
   </div>
 </main>
+<dialog id="cck-auth"><form method="dialog"><h2>连接管理接口</h2><p>此页面的数据和操作需要 CPA Management Key。密钥只保存在本页内存中，刷新后需重新输入。</p><input id="cck-key" type="password" autocomplete="off" placeholder="CPA Management Key" aria-label="CPA Management Key"><div class="settings-foot"><button class="btn sm primary" value="ok" type="submit">连接</button></div></form></dialog>
 <div class="toast" id="cck-toast" role="status" aria-atomic="true"></div>
 <script>
 ` + statusJS + `
@@ -1311,7 +1324,11 @@ const statusJS = `
   function patch(nv){
     var fk=focusKey();
     var curIds=$$('section.acct').map(function(s){return s.id;}).join(','), newIds=$$('section.acct',nv).map(function(s){return s.id;}).join(',');
-    if(curIds!==newIds){
+    var view=$('#view');
+    if(view.hasAttribute('data-shell')){
+      view.removeAttribute('data-shell'); view.innerHTML=nv.innerHTML;
+      if($('#cck-defaults')) $('#cck-defaults').hidden=true;
+    } else if(curIds!==newIds){
       if(anyBusy()) return;
       var defOpen=!$('#cck-defaults').hidden, logOpen=$('#cck-log')&&$('#cck-log').open, diagOpen=$('#cck-diag')&&$('#cck-diag').open;
       $('#view').innerHTML=nv.innerHTML;
@@ -1340,16 +1357,35 @@ const statusJS = `
   function refresh(){
     if(inflight) return inflight;
     var rb=$('#cck-refresh'); if(rb) rb.classList.add('busy');
-    inflight=fetch(urlWith({}),{credentials:'same-origin',cache:'no-store'}).then(load).catch(function(){ fails++; tickAge(); })
+    inflight=mfetch('/view',null).then(load).catch(function(err){ if(err&&err.auth) return; fails++; tickAge(); })
       .then(function(){ inflight=null; var b=$('#cck-refresh'); if(b) b.classList.remove('busy'); });
     return inflight;
   }
-  /* Writes carry X-CCK-Action; the server refuses writes without it. Never
-     replay a write by navigation: a ping may already have been sent. */
-  function send(url){ return fetch(url,{credentials:'same-origin',cache:'no-store',redirect:'follow',headers:{'X-CCK-Action':'1'}}); }
+  /* Reads and writes go to CPA's authenticated management routes. Inside the
+     panel the plugin-host proxy carries the session; opened directly, the page
+     asks for the Management Key and keeps it only in memory. Writes are POST
+     and are never replayed by navigation: a ping may already have been sent. */
+  var mkey='', authOpen=false;
+  var hostedPrefix=location.pathname.indexOf('/api/v1/plugin-host/')>=0?location.pathname.split('/api/v1/plugin-host/')[0]+'/api/v1/plugin-host':'';
+  var mbase=hostedPrefix+'/v0/management/plugins/claude-cache-keepalive';
+  function askKey(){
+    var d=document.getElementById('cck-auth'); if(!d||authOpen) return; authOpen=true;
+    d.addEventListener('close',function once(){ d.removeEventListener('close',once); authOpen=false;
+      var k=document.getElementById('cck-key'); mkey=(k.value||'').trim(); k.value=''; if(mkey) refresh(); });
+    if(d.showModal) d.showModal(); else d.setAttribute('open','');
+  }
+  function mfetch(path,params){
+    var h={}; if(mkey) h.Authorization='Bearer '+mkey;
+    var opt={credentials:'same-origin',cache:'no-store',headers:h};
+    if(params){ opt.method='POST'; h['Content-Type']='application/json'; opt.body=JSON.stringify({params:params}); }
+    return fetch(mbase+path,opt).then(function(r){
+      if(r.status===401||r.status===403){ askKey(); var e=new Error('需要管理密钥'); e.auth=true; throw e; }
+      return r;
+    });
+  }
+  function send(params){ var p={}; Object.keys(params||{}).forEach(function(k){ p[k]=String(params[k]); }); return mfetch('/actions',p); }
   function act(params){
-    var url=urlWith(params);
-    return send(url).then(load).catch(function(err){
+    return send(params).then(load).catch(function(err){
       toast('操作失败：'+((err&&err.message)||'网络错误'),{warn:true}); return refresh();
     });
   }
@@ -1452,7 +1488,7 @@ const statusJS = `
       var label=sec.getAttribute('data-label');
       act({bulk:sec.getAttribute('data-key'),on:want}).then(function(){
         toast('已为 '+label+(want==='1'?' 开启 ':' 关闭 ')+changed.length+' 路保活',{undo:function(){
-          changed.reduce(function(p,k){ return p.then(function(){ return send(urlWith({toggle:k,on:prev[k]})); }); },Promise.resolve())
+          changed.reduce(function(p,k){ return p.then(function(){ return send({toggle:k,on:prev[k]}); }); },Promise.resolve())
             .then(refresh).then(function(){ toast('已撤销'); });
         }});
       }); break;
@@ -1510,5 +1546,6 @@ const statusJS = `
   setInterval(function(){ if(!document.hidden && !anyBusy()) refresh(); },15000);
   setInterval(tickAge,5000);
   applyCollapsed(); applyFilters(); tickAge();
+  if($('#view').hasAttribute('data-shell')) refresh();
 })();
 `

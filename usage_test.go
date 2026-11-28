@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -339,8 +340,15 @@ func withRouting() {
 	mu.Unlock()
 }
 
-func pageActionHeaders() http.Header {
-	return http.Header{pageActionHeader: []string{"1"}}
+// actionRequest builds a status-page write as the authenticated management
+// actions route receives it (CPA has already checked the management key).
+func actionRequest(q url.Values) pluginapi.ManagementRequest {
+	params := map[string]string{}
+	for k := range q {
+		params[k] = q.Get(k)
+	}
+	body, _ := json.Marshal(map[string]any{"params": params})
+	return pluginapi.ManagementRequest{Method: http.MethodPost, Path: managementActionsPath, Body: body}
 }
 
 func interceptChat(t *testing.T, body []byte) pluginapi.RequestInterceptResponse {

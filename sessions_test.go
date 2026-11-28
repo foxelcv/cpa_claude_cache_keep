@@ -213,10 +213,7 @@ func TestHandleStatusRenameRedirects(t *testing.T) {
 	t.Cleanup(resetSessionsForTest)
 	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("开关跳转", "sys"))
 	id := listSessions()[0].ID
-	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
-		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
-		Query: url.Values{"rename": {id}, "name": {"实验室"}},
-	})
+	raw, err := json.Marshal(actionRequest(url.Values{"rename": {id}, "name": {"实验室"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +229,7 @@ func TestHandleStatusRenameRedirects(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
 	if listSessions()[0].Label != "实验室" {
@@ -240,7 +237,7 @@ func TestHandleStatusRenameRedirects(t *testing.T) {
 	}
 }
 
-func TestHandleStatusToggleRedirects(t *testing.T) {
+func TestHandleStatusToggleAction(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	upsertSession("claude-opus-5", "claude", "claude", nil, claudeBody("开关跳转", "sys"))
@@ -248,10 +245,7 @@ func TestHandleStatusToggleRedirects(t *testing.T) {
 	if listSessions()[0].Enabled {
 		t.Fatal("new session should start unchecked")
 	}
-	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
-		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
-		Query: url.Values{"toggle": {id}, "on": {"1"}},
-	})
+	raw, err := json.Marshal(actionRequest(url.Values{"toggle": {id}, "on": {"1"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,18 +261,18 @@ func TestHandleStatusToggleRedirects(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d body=%s", out.StatusCode, env.Result)
 	}
-	if loc := out.Headers.Get("Location"); loc != "/v0/resource/plugins/claude-cache-keepalive/status" {
-		t.Fatalf("location=%q", loc)
+	if !strings.Contains(string(out.Body), `id="view"`) {
+		t.Fatal("action should answer with the refreshed page")
 	}
 	if !listSessions()[0].Enabled {
 		t.Fatal("session should be checked after toggle")
 	}
 }
 
-func TestHandleStatusPingRedirects(t *testing.T) {
+func TestHandleStatusPingAction(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	f := &fakeHost{}
@@ -294,10 +288,7 @@ func TestHandleStatusPingRedirects(t *testing.T) {
 	sessions[id].PingMissStreak = 2
 	mu.Unlock()
 
-	raw, err := json.Marshal(pluginapi.ManagementRequest{Headers: pageActionHeaders(),
-		Path:  "/v0/resource/plugins/claude-cache-keepalive/status",
-		Query: url.Values{"ping": {id}},
-	})
+	raw, err := json.Marshal(actionRequest(url.Values{"ping": {id}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +304,7 @@ func TestHandleStatusPingRedirects(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.StatusCode != http.StatusSeeOther {
+	if out.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
 	if len(f.execCalls) != 1 || f.execCalls[0].AuthID != "auth-a" || !strings.Contains(string(f.execCalls[0].Body), `"max_tokens":1`) {
