@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.3 (2026-12-01)
+
+- Fix: sessions without a Claude Code title showed Claude Code's own wrappers as their name, such as `<local-command-caveat>The command below wa…`, `The following is the user's CLAU…` or `This session is being continued from a pre…`. Claude Code names a session only once, so a session continued after a compact, resumed in a new process, or opened with a slash command never gets a naming reply. The fallback name now skips local command records (`local-command-caveat`, `command-name`/`command-message`/`command-args`, `local-command-stdout`/`stderr`), injected CLAUDE.md blocks and compact continuation text, and looks through up to 60 user turns for the first text you typed. A continued session with nothing typed since shows `续接：` plus the first line under "Primary Request and Intent" in the summary; a session that only ran a slash command shows the command, such as `/model`.
+- A wrapper name saved by an older build is replaced on the next turn, even right after a compact.
+
 ## 0.12.2 (2026-11-28)
 
 - Account emails show again behind Cloudflare. The management view is now sent as `text/plain` (the page still parses it as HTML), so Cloudflare's email obfuscation no longer turns every address into `[email protected]`.

@@ -322,7 +322,10 @@ func isCompactRequest(headers http.Header, body []byte) bool {
 }
 
 func sessionLabel(body []byte) string {
-	text := strings.Join(strings.Fields(firstUserPrompt(body)), " ")
+	text := strings.Join(strings.Fields(labelPrompt(body)), " ")
+	if text == "" {
+		text = strings.Join(strings.Fields(firstUserPrompt(body)), " ")
+	}
 	if text == "" {
 		return "未命名对话"
 	}

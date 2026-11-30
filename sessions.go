@@ -87,7 +87,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	id := resolveSessionIDLocked(sid, contentID)
 	flush, titlesDirty = titlesDirty, false
 	if existing, ok := sessions[id]; ok {
-		if !existing.CustomLabel && !(compact && strings.TrimSpace(existing.Label) != "") {
+		if !existing.CustomLabel && !(compact && strings.TrimSpace(existing.Label) != "" && !isWrapperLabel(existing.Label)) {
 			existing.Label = label
 		}
 		existing.Model = model

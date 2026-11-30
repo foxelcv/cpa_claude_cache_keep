@@ -72,7 +72,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.12.2"
+	pluginVersion = "0.12.3"
 )
 
 type envelope struct {
