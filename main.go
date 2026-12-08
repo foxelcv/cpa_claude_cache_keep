@@ -72,7 +72,7 @@ import (
 
 const (
 	pluginID      = "claude-cache-keepalive"
-	pluginVersion = "0.12.3"
+	pluginVersion = "0.13.0"
 )
 
 type envelope struct {
@@ -112,6 +112,7 @@ type statusPage struct {
 	MaxTokens         int
 	MaxSessions       int
 	IdleEvictMin      int
+	RetentionHours    int
 	LastPingAt        time.Time
 	LastPingError     string
 	LoopStartedAt     time.Time
@@ -191,6 +192,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 func cliproxyPluginShutdown() {
 	stopLoop()
 	flushSessionUsage()
+	flushSessions(true)
 }
 
 func handleMethod(method string, request []byte) ([]byte, error) {
@@ -210,6 +212,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodPluginShutdown:
 		stopLoop()
 		flushSessionUsage()
+		flushSessions(true)
 		return okEnvelope(map[string]any{})
 	case pluginabi.MethodRequestInterceptBefore:
 		return handleInterceptBefore(request)
@@ -288,8 +291,9 @@ func pluginRegistration() registration {
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "interval_minutes", Type: pluginapi.ConfigFieldTypeInteger, Description: "How often to replay enabled sessions. Default 50."},
 				{Name: "max_tokens", Type: pluginapi.ConfigFieldTypeInteger, Description: "Output cap on keepalive pings. Default 1."},
-				{Name: "max_sessions", Type: pluginapi.ConfigFieldTypeInteger, Description: "Max remembered conversations. Default 8."},
-				{Name: "idle_evict_minutes", Type: pluginapi.ConfigFieldTypeInteger, Description: "Drop unchecked sessions after this idle time. Default 180. 0 keeps them until replaced."},
+				{Name: "max_sessions", Type: pluginapi.ConfigFieldTypeInteger, Description: "Max remembered conversations. Default 30, at most 100."},
+				{Name: "session_retention_hours", Type: pluginapi.ConfigFieldTypeInteger, Description: "Sessions are saved to disk and survive restarts; drop any session whose last real chat is older than this. Default 72 (3 days). 0 keeps them until replaced."},
+				{Name: "idle_evict_minutes", Type: pluginapi.ConfigFieldTypeInteger, Description: "Optional: drop unchecked sessions sooner, after this idle time. Default 0 (off; session_retention_hours applies)."},
 				{Name: "window_minutes", Type: pluginapi.ConfigFieldTypeInteger, Description: "Usage window matching Claude's 5-hour session limit. Default 300."},
 				{Name: "stop_percent", Type: pluginapi.ConfigFieldTypeInteger, Description: "Stop CPA chat at this 5-hour utilization percent. Default 95. Status page can change it; 60-99."},
 				{Name: "reserve_percent", Type: pluginapi.ConfigFieldTypeInteger, Description: "How much of the 5-hour window to leave after stop_percent. Default 5. Ignored if stop_percent is set."},
@@ -338,6 +342,9 @@ func applyConfig(request []byte) {
 	if v1Raw != nil {
 		backupV1Settings(v1Raw)
 		writePersistedSettings()
+	}
+	if n := loadSavedSessions(time.Now()); n > 0 {
+		_ = hostLog(fmt.Sprintf("claude-cache-keepalive: restored %d saved sessions", n))
 	}
 }
 
@@ -463,7 +470,9 @@ func handleUsage(raw []byte) {
 	keep := recordUsage(rec)
 	if isClaudeUpstream(rec.Provider, rec.Model) || isClaudeUpstream("", rec.Model) {
 		read, write := cacheTokensFromDetail(rec.Detail)
-		recordSessionUsage(raw, rec.Model, rec.Failed, keep, rec.Detail.InputTokens, rec.Detail.OutputTokens, read, write, rec.RequestedAt)
+		if id, main := recordSessionUsage(raw, rec.Model, rec.Failed, keep, rec.Detail.InputTokens, rec.Detail.OutputTokens, read, write, rec.RequestedAt); main && read > 0 {
+			clearCacheRebuild(id)
+		}
 	}
 	go syncRoutingPolicies(time.Now())
 }
@@ -775,6 +784,7 @@ func pingLoop(stop <-chan struct{}) {
 		case <-ticker.C:
 			syncRoutingPolicies(time.Now())
 			flushSessionUsage()
+			flushSessions(false)
 			sent, n, err := pingOnce()
 			if !sent {
 				continue
@@ -926,6 +936,16 @@ func pingSessionNow(id string) error {
 	}
 	mu.Unlock()
 	err := pingSession(snap, maxTokens)
+	if err == nil {
+		// 立即保活 is the user's call: it rewrites the cache if it was cold,
+		// and the schedule resumes from here.
+		mu.Lock()
+		if item := sessions[id]; item != nil && !item.ColdAt.IsZero() {
+			item.ColdAt = time.Time{}
+			sessionsDirty = true
+		}
+		mu.Unlock()
+	}
 	recordSessionPing(id, time.Now(), err)
 	mu.Lock()
 	lastPingAt = time.Now()
@@ -947,6 +967,7 @@ func currentStatus() statusPage {
 		MaxTokens:         cfg.MaxTokens,
 		MaxSessions:       cfg.MaxSessions,
 		IdleEvictMin:      cfg.IdleEvictMinutes,
+		RetentionHours:    cfg.SessionRetentionHours,
 		LastPingAt:        lastPingAt,
 		LastPingError:     lastErr,
 		LoopStartedAt:     loopStartedAt,
@@ -1060,4 +1081,16 @@ func cloneHeader(headers http.Header) http.Header {
 		cloned[key] = append([]string(nil), values...)
 	}
 	return cloned
+}
+
+// clearCacheRebuild ends the "rebuilding" chip once a real turn reads the
+// cache on the new account; before, only a keepalive hit cleared it, so a
+// session with keepalive off kept the chip forever.
+func clearCacheRebuild(id string) {
+	mu.Lock()
+	defer mu.Unlock()
+	if item := sessions[id]; item != nil && !item.CacheRebuildAt.IsZero() {
+		item.CacheRebuildAt = time.Time{}
+		sessionsDirty = true
+	}
 }

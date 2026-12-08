@@ -291,6 +291,15 @@ func refreshHostState(now time.Time) (hostCapabilities, int) {
 	mu.Lock()
 	hostCaps = caps
 	lastPushedPolicy = map[string]routingPolicy{}
+	if err == nil && len(auths) > 0 {
+		known := make(map[string]bool, len(auths))
+		for _, f := range auths {
+			if f.ID != "" {
+				known[f.ID] = true
+			}
+		}
+		dropOrphanOwnersLocked(known)
+	}
 	mu.Unlock()
 	return caps, seeded
 }

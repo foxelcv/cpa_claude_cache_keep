@@ -35,7 +35,15 @@ type session struct {
 	PingMisses         int
 	PingExpensive      bool
 	CompactOffAt       time.Time
-	Info               bodyInfo
+	// ColdAt marks a restored session whose cache expired while CPA was
+	// down: it stays checked but is not replayed until the next real turn.
+	ColdAt time.Time
+	// Probe marks a one-shot request without a Claude Code session id
+	// (account probes, onboarding tests). Probes are listed apart and
+	// evicted first.
+	Probe   bool
+	Info    bodyInfo
+	bodyVer uint64
 }
 
 func upsertSession(model, sourceFormat, toFormat string, headers http.Header, body []byte) {
@@ -59,7 +67,7 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		// may compact and walk away for hours, so stop keepalive right now
 		// instead of waiting for a next turn that may never come. The
 		// snapshot keeps the last real turn.
-		compactSessionOff(claudeSessionID(headers, body), contentSessionKey(model, body), time.Now())
+		compactSessionOff(claudeSessionID(headers, body), contentSessionKeyFor(model, body, accountKey(authID, authIndex)), time.Now())
 		return
 	}
 	kind := subagentKind(headers, body)
@@ -68,7 +76,8 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 	label := sessionLabel(body)
 	compact := looksLikeCompact(firstUserText(body))
 	sid := claudeSessionID(headers, body)
-	contentID := contentSessionKey(model, body)
+	contentID := contentSessionKeyFor(model, body, accountKey(authID, authIndex))
+	probe := sid == "" && isProbeBody(body)
 	flush := false
 	defer func() {
 		if flush {
@@ -100,7 +109,11 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		existing.Info = info
 		existing.PingMissStreak = 0
 		existing.PingExpensive = false
-		setSessionOwnerLocked(existing, authID, authIndex, now)
+		existing.ColdAt = time.Time{}
+		existing.Probe = probe
+		existing.bodyVer = nextBodyVerLocked()
+		setSessionOwnerLocked(existing, authID, authIndex, sid != "", now)
+		sessionsDirty = true
 		return
 	}
 	if sessions == nil {
@@ -122,15 +135,21 @@ func upsertSessionOwned(model, sourceFormat, toFormat string, headers http.Heade
 		AuthID:       authID,
 		AuthIndex:    authIndex,
 		AITitle:      takePendingTitleLocked(id),
+		Probe:        probe,
+		bodyVer:      nextBodyVerLocked(),
 	}
 	restoreTitleLocked(sessions[id])
+	sessionsDirty = true
 }
 
-func setSessionOwnerLocked(item *session, authID, authIndex string, now time.Time) {
+// Only a session with a Claude Code session id can really move: without one
+// the key already includes the account, so the same text on another account
+// is another session, never a migration.
+func setSessionOwnerLocked(item *session, authID, authIndex string, hasSID bool, now time.Time) {
 	if authID == "" && authIndex == "" {
 		return
 	}
-	if prev := sessionAccountKey(item); prev != unownedAccountKey && prev != accountKey(authID, authIndex) {
+	if prev := sessionAccountKey(item); hasSID && prev != unownedAccountKey && prev != accountKey(authID, authIndex) {
 		item.PreviousAuthID = prev
 		item.CacheRebuildAt = now
 	}
@@ -179,9 +198,11 @@ func rekeySessionLocked(item *session, newID string) {
 			dest.LastPingAt = item.LastPingAt
 		}
 		delete(sessions, oldID)
+		sessionsDirty = true
 		return
 	}
 	delete(sessions, oldID)
+	sessionsDirty = true
 	item.ID = newID
 	if t := takePendingTitleLocked(newID); t != "" {
 		item.AITitle = t
@@ -213,6 +234,7 @@ func compactSessionOff(sid, contentID string, now time.Time) bool {
 	}
 	item.Enabled = false
 	item.CompactOffAt = now
+	sessionsDirty = true
 	return true
 }
 
@@ -225,6 +247,7 @@ func setSessionEnabled(id string, enabled bool) bool {
 	}
 	item.Enabled = enabled
 	item.CompactOffAt = time.Time{}
+	sessionsDirty = true
 	if enabled {
 		item.LastPingError = ""
 	}
@@ -238,6 +261,7 @@ func forgetSession(id string) bool {
 		return false
 	}
 	delete(sessions, id)
+	sessionsDirty = true
 	return true
 }
 
@@ -256,6 +280,7 @@ func renameSession(id, name string) bool {
 		item.CustomLabel = true
 		item.Label = name
 	}
+	sessionsDirty = true
 	changed := rememberTitleLocked(id, nil, &name, time.Now())
 	mu.Unlock()
 	if changed {
@@ -284,7 +309,7 @@ func dueSnapshots(now time.Time, interval time.Duration) []session {
 		if item == nil || !item.Enabled || len(item.Body) == 0 {
 			continue
 		}
-		if item.PingExpensive {
+		if item.PingExpensive || !item.ColdAt.IsZero() {
 			continue
 		}
 		if !sessionDue(item.LastSeen, item.LastPingAt, now, interval) {
@@ -331,6 +356,7 @@ func recordSessionPing(id string, pingedAt time.Time, pingErr error) {
 	if !ok {
 		return
 	}
+	sessionsDirty = true
 	if pingErr != nil {
 		item.LastPingError = pingErr.Error()
 		return
@@ -343,6 +369,13 @@ func evictSessionsLocked(now time.Time, keep int) {
 	if keep < 0 {
 		keep = 0
 	}
+	before := len(sessions)
+	defer func() {
+		if len(sessions) != before {
+			sessionsDirty = true
+		}
+	}()
+	pruneExpiredLocked(now)
 	idle := time.Duration(cfg.IdleEvictMinutes) * time.Minute
 	if idle > 0 {
 		for id, item := range sessions {
@@ -358,10 +391,21 @@ func evictSessionsLocked(now time.Time, keep int) {
 			}
 		}
 	}
-	// Over the cap, drop unchecked (not keepalive) first, then the
-	// least-recently-seen session. Keepalive rows stay until nothing
-	// else can be replaced.
+	// Over the cap, drop probes first, then unchecked (not keepalive),
+	// then the least-recently-seen session. Keepalive rows stay until
+	// nothing else can be replaced.
 	for len(sessions) > keep {
+		probeID := ""
+		var probeSeen time.Time
+		for id, item := range sessions {
+			if item != nil && item.Probe && !item.Enabled && (probeID == "" || item.LastSeen.Before(probeSeen)) {
+				probeID, probeSeen = id, item.LastSeen
+			}
+		}
+		if probeID != "" {
+			delete(sessions, probeID)
+			continue
+		}
 		dropID := ""
 		var dropSeen time.Time
 		dropEnabled := true
@@ -436,4 +480,5 @@ func resetSessionsForTest() {
 	titleMu.Unlock()
 	resetSessionUsageForTest()
 	resetDiagForTest()
+	resetSessionStoreForTest()
 }

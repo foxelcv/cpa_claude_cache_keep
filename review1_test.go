@@ -47,10 +47,11 @@ func TestPingSkipsWhenOwnerChangedAfterSnapshot(t *testing.T) {
 	f := &fakeHost{}
 	installFakeHost(t, f)
 	body := claudeBody("换号了", "sys")
-	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, body, "auth-a", "1")
+	h := http.Header{"X-Claude-Code-Session-Id": []string{"sid-move"}}
+	upsertSessionOwned("claude-opus-5", "claude", "claude", h, body, "auth-a", "1")
 	id := listSessions()[0].ID
 	snap, _ := cloneSessionByID(id)
-	upsertSessionOwned("claude-opus-5", "claude", "claude", nil, body, "auth-b", "2")
+	upsertSessionOwned("claude-opus-5", "claude", "claude", h, body, "auth-b", "2")
 	if err := pingSession(snap, 1); err == nil || !strings.Contains(err.Error(), "换到别的账号") {
 		t.Fatalf("stale snapshot must not ping the old account: %v", err)
 	}

@@ -120,7 +120,7 @@ func TestUIMigratedChipClearsOnHit(t *testing.T) {
 	sessions[id].PreviousAuthID = "auth-a"
 	sessions[id].CacheRebuildAt = sessions[id].LastSeen
 	mu.Unlock()
-	if !strings.Contains(renderStatusHTML(), "已迁移自") {
+	if !strings.Contains(renderStatusHTML(), "已从 ") {
 		t.Fatal("missing migrated chip")
 	}
 	mu.Lock()

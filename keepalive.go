@@ -23,21 +23,29 @@ type bodyInfo struct {
 }
 
 type pluginConfig struct {
-	IntervalMinutes  int    `yaml:"interval_minutes"`
-	MaxTokens        int    `yaml:"max_tokens"`
-	MaxSessions      int    `yaml:"max_sessions"`
-	IdleEvictMinutes int    `yaml:"idle_evict_minutes"`
-	WindowMinutes    int    `yaml:"window_minutes"`
-	ReservePercent   int    `yaml:"reserve_percent"`
-	StopPercent      int    `yaml:"stop_percent"`
-	FiveHourBudget   int64  `yaml:"five_hour_budget"`
-	GuardChat        *bool  `yaml:"guard_chat"`
-	MessagesURL      string `yaml:"messages_url"`
-	DiagLog          *bool  `yaml:"diag_log"`
+	IntervalMinutes  int `yaml:"interval_minutes"`
+	MaxTokens        int `yaml:"max_tokens"`
+	MaxSessions      int `yaml:"max_sessions"`
+	IdleEvictMinutes int `yaml:"idle_evict_minutes"`
+	// SessionRetentionHours drops any session whose last real chat is
+	// older than this, checked or not. 0 keeps them until replaced.
+	SessionRetentionHours int    `yaml:"session_retention_hours"`
+	WindowMinutes         int    `yaml:"window_minutes"`
+	ReservePercent        int    `yaml:"reserve_percent"`
+	StopPercent           int    `yaml:"stop_percent"`
+	FiveHourBudget        int64  `yaml:"five_hour_budget"`
+	GuardChat             *bool  `yaml:"guard_chat"`
+	MessagesURL           string `yaml:"messages_url"`
+	DiagLog               *bool  `yaml:"diag_log"`
 }
 
+const (
+	defaultMaxSessions = 30
+	maxSessionsCap     = 100
+)
+
 func defaultConfig() pluginConfig {
-	return pluginConfig{IntervalMinutes: 50, MaxTokens: 1, MaxSessions: 8, IdleEvictMinutes: 180, WindowMinutes: defaultWindowMin, ReservePercent: defaultReservePct, MessagesURL: defaultMessagesURL}
+	return pluginConfig{IntervalMinutes: 50, MaxTokens: 1, MaxSessions: defaultMaxSessions, IdleEvictMinutes: 0, SessionRetentionHours: defaultRetentionHours, WindowMinutes: defaultWindowMin, ReservePercent: defaultReservePct, MessagesURL: defaultMessagesURL}
 }
 
 func parseConfig(raw []byte) pluginConfig {
@@ -53,13 +61,16 @@ func parseConfig(raw []byte) pluginConfig {
 		cfg.MaxTokens = 1
 	}
 	if cfg.MaxSessions <= 0 {
-		cfg.MaxSessions = 8
+		cfg.MaxSessions = defaultMaxSessions
 	}
-	if cfg.MaxSessions > 32 {
-		cfg.MaxSessions = 32
+	if cfg.MaxSessions > maxSessionsCap {
+		cfg.MaxSessions = maxSessionsCap
 	}
 	if cfg.IdleEvictMinutes < 0 {
-		cfg.IdleEvictMinutes = 180
+		cfg.IdleEvictMinutes = 0
+	}
+	if cfg.SessionRetentionHours < 0 {
+		cfg.SessionRetentionHours = defaultRetentionHours
 	}
 	if cfg.WindowMinutes <= 0 {
 		cfg.WindowMinutes = defaultWindowMin
@@ -207,6 +218,35 @@ func contentSessionKey(model string, body []byte) string {
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(model)) + "\n" + first + "\n" + system))
 	return hex.EncodeToString(sum[:8])
+}
+
+// contentSessionKeyFor keys a request that has no Claude Code session id.
+// The account is part of the key: identical one-shot requests sent to
+// several accounts (Keep Rolling's "hi", onboarding tests) are separate
+// sessions, not one session hopping between accounts.
+func contentSessionKeyFor(model string, body []byte, account string) string {
+	if account == "" || account == unownedAccountKey {
+		return contentSessionKey(model, body)
+	}
+	first := firstUserText(body)
+	system := systemText(body)
+	if len(system) > 2048 {
+		system = system[:2048]
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(model)) + "\n" + first + "\n" + system + "\nacct\n" + account))
+	return hex.EncodeToString(sum[:8])
+}
+
+// isProbeBody reports a one-shot request: one user message, no system
+// prompt, no tools. Real Claude Code turns always carry a system prompt.
+func isProbeBody(body []byte) bool {
+	if gjson.GetBytes(body, "messages.#").Int() > 1 {
+		return false
+	}
+	if strings.TrimSpace(systemText(body)) != "" {
+		return false
+	}
+	return gjson.GetBytes(body, "tools.#").Int() == 0
 }
 
 func looksLikeCompact(text string) bool {

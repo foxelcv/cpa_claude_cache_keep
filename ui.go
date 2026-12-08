@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"html/template"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,8 @@ type pageView struct {
 	MaxTokens    int
 	MaxSessions  int
 	IdleEvictMin int
+	Retention    string
+	ProbeCount   int
 
 	AccountCount   int
 	OKCount        int
@@ -265,6 +268,7 @@ func buildPageView(now time.Time) pageView {
 		MaxTokens:    st.MaxTokens,
 		MaxSessions:  st.MaxSessions,
 		IdleEvictMin: st.IdleEvictMin,
+		Retention:    retentionText(st.RetentionHours, st.IdleEvictMin),
 		SessionCount: len(st.Sessions),
 		EnabledCount: st.EnabledCount,
 		OffCount:     len(st.Sessions) - st.EnabledCount,
@@ -275,6 +279,13 @@ func buildPageView(now time.Time) pageView {
 		HasQuotaLog:  len(st.QuotaLog) > 0,
 		DiagLog:      diagLogEnabled(),
 	}
+	for _, item := range st.Sessions {
+		if item.Probe && !item.Enabled {
+			view.ProbeCount++
+		}
+	}
+	view.SessionCount -= view.ProbeCount
+	view.OffCount -= view.ProbeCount
 	view.DiagRows, view.DiagSeen = buildDiagRows(now)
 	c := usageCountersSnapshot()
 	view.DiagUsage = fmt.Sprintf("用量记录 %d：主线程 %d · 子代理 %d · 辅助 %d · 无会话 %d · 保活 %d · 最近前缀 %s", c.Records, c.Main, c.Subagent, c.Helper, c.NoSession, c.Keepalive, dash(c.LastPrefix))
@@ -567,6 +578,8 @@ func buildSessionView(item session, now time.Time, interval time.Duration, label
 		sv.HitText, sv.HitClass = "—", "b-muted"
 	}
 	switch {
+	case item.Enabled && !item.ColdAt.IsZero():
+		sv.NextState = "缓存已过期，等下次对话"
 	case !item.Enabled && !item.CompactOffAt.IsZero():
 		sv.NextState = "压缩后已自动关闭"
 	case !item.Enabled:
@@ -593,12 +606,22 @@ func buildSessionView(item session, now time.Time, interval time.Duration, label
 		if from == "" {
 			from = "其他号"
 		}
-		sv.ChipText, sv.ChipClass, sv.ChipIcon = "已迁移自 "+from+" · 缓存重建中", "b-info", "i-move"
+		to := labels[sessionAccountKey(&item)]
+		if to == "" {
+			to = "当前号"
+		}
+		sv.ChipText, sv.ChipClass, sv.ChipIcon = "已从 "+from+" 迁到 "+to+" · 缓存重建中", "b-info", "i-move"
+		sv.ChipTitle = "同一个 Claude Code 会话这次被 CPA 分到了另一个号，新号上要重新写一次缓存；对话或保活第一次读到缓存后这个标记会消失。"
+	case item.Enabled && !item.ColdAt.IsZero():
+		sv.ChipText, sv.ChipClass, sv.ChipIcon = "重启期间缓存已过期", "b-warn", "i-pause"
+		sv.ChipTitle = "CPA 重启时这段对话的缓存已经过期，自动保活先不打，免得整段重写缓存；下次对话后自动接上。也可以点立即保活手动续。"
 	case item.PingExpensive:
 		sv.ChipText, sv.ChipClass, sv.ChipIcon = "连续未命中，已暂停", "b-warn", "i-pause"
 		sv.ChipTitle = "连续两次保活都没命中缓存，自动保活暂停，避免反复重写缓存；下次对话后恢复。"
 	}
 	switch {
+	case item.Probe && !item.Enabled:
+		sv.rank, sv.RowClass, sv.Filter = 3, "off", "probe"
 	case item.LastPingError != "":
 		sv.rank, sv.RowClass, sv.Filter = 0, "err", "err"
 	case item.Enabled:
@@ -1055,7 +1078,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
   {{if not .NoSess}}
   <div class="filters">
     <div class="seg" role="group" aria-label="按状态筛选">
-      <button type="button" data-filter="all" aria-pressed="true">全部<span class="n num">{{.SessionCount}}</span></button><button type="button" data-filter="on" aria-pressed="false">保活中<span class="n num">{{.EnabledCount}}</span></button><button type="button" data-filter="off" aria-pressed="false">未保活<span class="n num">{{.OffCount}}</span></button><button type="button" data-filter="err" aria-pressed="false">异常<span class="n num">{{.ErrorCount}}</span></button>
+      <button type="button" data-filter="all" aria-pressed="true">全部<span class="n num">{{.SessionCount}}</span></button><button type="button" data-filter="on" aria-pressed="false">保活中<span class="n num">{{.EnabledCount}}</span></button><button type="button" data-filter="off" aria-pressed="false">未保活<span class="n num">{{.OffCount}}</span></button><button type="button" data-filter="err" aria-pressed="false">异常<span class="n num">{{.ErrorCount}}</span></button><button type="button" data-filter="probe" aria-pressed="false" title="不带会话 ID 的单句探测请求（Keep Rolling、开号测试等），不计入全部">探测<span class="n num">{{.ProbeCount}}</span></button>
     </div>
     <label class="sr" for="cck-acct">按账号筛选</label>
     <select class="select" id="cck-acct"><option value="">账号：全部</option>{{range .Accounts}}<option value="{{.DomID}}">{{.Label}}</option>{{end}}</select>
@@ -1183,7 +1206,7 @@ footer button.link{color:var(--cck-accent);background:none;border:0;padding:0;te
     </div>{{end}}
   </details>
   <footer class="num">
-    <span>间隔 {{.IntervalMin}} 分钟 · max_tokens {{.MaxTokens}} · 上限 {{.MaxSessions}} 路 · 空闲淘汰 {{.IdleEvictMin}} 分钟</span>
+    <span>间隔 {{.IntervalMin}} 分钟 · max_tokens {{.MaxTokens}} · 上限 {{.MaxSessions}} 路 · {{.Retention}}</span>
     <button type="button" class="link" data-act="defaults" aria-expanded="false" aria-controls="cck-defaults">默认设置</button>
     {{if .SubagentNote}}<span>{{.SubagentNote}}</span>{{end}}
     <span>v{{.Version}}</span>
@@ -1287,8 +1310,8 @@ const statusJS = `
     $$('section.acct').forEach(function(sec){
       var rows=$$('.r',sec), shown=0;
       rows.forEach(function(r){
-        var f=r.getAttribute('data-filter'); counts.all++; counts[f]=(counts[f]||0)+1; if(f==='err' && r.getAttribute('data-on')==='1') counts.on++;
-        var ok=(filt.f==='all'||f===filt.f||(filt.f==='on'&&f==='err'&&r.getAttribute('data-on')==='1')) && (!q||(r.getAttribute('data-title')||'').toLowerCase().indexOf(q)>=0);
+        var f=r.getAttribute('data-filter'); if(f!=='probe') counts.all++; counts[f]=(counts[f]||0)+1; if(f==='err' && r.getAttribute('data-on')==='1') counts.on++;
+        var ok=((filt.f==='all'&&f!=='probe')||f===filt.f||(filt.f==='on'&&f==='err'&&r.getAttribute('data-on')==='1')) && (!q||(r.getAttribute('data-title')||'').toLowerCase().indexOf(q)>=0);
         r.hidden=!ok; if(ok) shown++;
       });
       total+=rows.length; if(shown) any=true;
@@ -1577,3 +1600,14 @@ const statusJS = `
   if($('#view').hasAttribute('data-shell')) refresh();
 })();
 `
+
+func retentionText(hours, idleMin int) string {
+	out := "会话保留 " + strconv.Itoa(hours) + " 小时（重启不丢）"
+	if hours <= 0 {
+		out = "会话不按时间清理（重启不丢）"
+	}
+	if idleMin > 0 {
+		out += " · 未勾选 " + strconv.Itoa(idleMin) + " 分钟后淘汰"
+	}
+	return out
+}

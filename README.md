@@ -26,7 +26,7 @@ A successful keepalive is a real Messages completion that **reads** the cached p
 
 ### What it does
 
-- Remembers up to `max_sessions` chats (default 8) across all accounts, grouped under the account CPA actually picked. With `X-Claude-Code-Session-Id`, `/compact` stays the same row. Without that header it keys on model + first user message + system; compact may show up as a new row and is not merged into another chat
+- Remembers up to `max_sessions` chats (default 30, cap 100) across all accounts, grouped under the account CPA actually picked. With `X-Claude-Code-Session-Id`, `/compact` stays the same row. Without that header it keys on model + first user message + system + the account, so the same one-line probe sent to two accounts is two rows, never a migration; compact may show up as a new row and is not merged into another chat
 - The Claude Code session title (the `claude-haiku` naming reply) is read from the response stream and shown as the row name; a custom name still wins
 - New chats default to keepalive off, and on a fresh install each account's auto-keepalive is off too; settings migrated from 0.8.x keep it on. Check a session on the status page to keep it. From the last real chat request, each checked session is POSTed back to local `/v1/messages` every 50 minutes (`max_tokens=1`, `stream=false`). Thinking / effort are left as-is so the cache key does not change
 - Status page: toggle, rename, forget, **Ping now** (replays that session immediately, even if the timer is still running), the 5-hour stop percent, and 5h / 7d utilization from upstream headers
@@ -34,9 +34,9 @@ A successful keepalive is a real Messages completion that **reads** the cached p
 - Guard modes per account: `block` (default) keeps chats already on the account there and blocks them until the reset, while CPA sends new sessions to another account; `migrate` also moves bound sessions to another account (the cache is lost); `off` never steers. Steering needs a CPA with `host.routing.set_session_policy`; without it only the local block works
 - After a 5-hour stop, **chat stays blocked** until utilization **actually** reaches the stop line (default 95%). A cache-miss rewrite is not used to predict the next turn. `/compact` still goes through. Status page can turn this local block off. If chat and keepalive are both paused and no Reset time is known, one probe chat is allowed so the window cannot deadlock
 
-Unchecked sessions still update their snapshot on new messages. Checked sessions are not evicted for idle. Unchecked ones older than `idle_evict_minutes` (default 180) are dropped; over the cap, unchecked chats are replaced first, then the least-recent.
+Unchecked sessions still update their snapshot on new messages. Every session, checked or not, is kept for `session_retention_hours` (default 72) after its last request, then dropped. `idle_evict_minutes` (default 0, off) can drop unchecked ones sooner. Over the cap, unchecked one-line probes go first, then other unchecked chats, then the least-recent. One-line requests without a session id (Keep Rolling, account tests) are listed under the 探测 filter, not under 全部.
 
-Restarting CPA clears in-memory sessions and the 5-hour usage window; accounts reseed from CPA's saved quota snapshot. Status-page settings (defaults and per-account overrides) are written to `claude-cache-keepalive.settings.json` (v2) and survive restart. A 0.8.x v1 file is migrated once and kept as `.v1.bak`.
+The session list (with each request snapshot, gzip, minus `Authorization`, `X-Api-Key`, `Cookie` and hop-by-hop headers) is saved in `claude-cache-keepalive.sessions/` (mode 0700, files 0600) every 30 seconds and on shutdown, and restored on start. It holds conversation text, so it is not covered by the `claude-cache-keepalive.*.json` backup glob. A checked session whose cache has likely expired during the restart (older than its TTL minus 2 minutes) restores as cold: it is not pinged automatically until the next real turn, or a manual ping. Compact-off and paused state are kept. Restarting CPA clears the 5-hour usage window; accounts reseed from CPA's saved quota snapshot. Status-page settings (defaults and per-account overrides) are written to `claude-cache-keepalive.settings.json` (v2) and survive restart. A 0.8.x v1 file is migrated once and kept as `.v1.bak`.
 
 Requires a CPA host at plugin schema 5 or newer; account steering also needs `host.routing.set_session_policy`.
 
@@ -78,8 +78,9 @@ plugins:
       enabled: true
       interval_minutes: 50
       max_tokens: 1
-      max_sessions: 8
-      idle_evict_minutes: 180
+      max_sessions: 30
+      session_retention_hours: 72
+      idle_evict_minutes: 0
       window_minutes: 300
       stop_percent: 95
       five_hour_budget: 0
@@ -140,8 +141,9 @@ Cache misses are usually a **prefix change**, not a missing 1-token output: `cur
 |------|---------|---------|
 | `interval_minutes` | 50 | Keepalive interval |
 | `max_tokens` | 1 | Keepalive output cap |
-| `max_sessions` | 8 | Max remembered chats (cap 32) |
-| `idle_evict_minutes` | 180 | Drop unchecked chats this idle; `0` disables idle eviction |
+| `max_sessions` | 30 | Max remembered chats (cap 100) |
+| `session_retention_hours` | 72 | Keep any chat this long after its last request, across restarts; `0` keeps until the cap |
+| `idle_evict_minutes` | 0 | Drop unchecked chats sooner when this idle; `0` disables |
 | `window_minutes` | 300 | Usage window (~Claude 5-hour rolling limit) |
 | `stop_percent` | 95 | Stop CPA chat at this 5h percent. Editable on the status page |
 | `reserve_percent` | 5 | Slice left after the stop line. Overridden if `stop_percent` is set |
@@ -174,7 +176,7 @@ If upstream TTL is still 5 minutes, a 50-minute ping is too late. Set `promptCac
 
 ### 做什么
 
-- 所有账号合计最多记住 `max_sessions` 路（默认 8），按 CPA 实际选中的账号分组。有 `X-Claude-Code-Session-Id` 时按这个 ID 认对话，`/compact` 后仍是同一路。没有这个头时只用「模型 + 第一条用户消息 + system」，compact 可能显示成新的一行，不会猜着并进别的对话
+- 所有账号合计最多记住 `max_sessions` 路（默认 30，上限 100），按 CPA 实际选中的账号分组。有 `X-Claude-Code-Session-Id` 时按这个 ID 认对话，`/compact` 后仍是同一路。没有这个头时用「模型 + 第一条用户消息 + system + 账号」，同一句探测发到两个号是两行，不会显示成迁移；compact 可能显示成新的一行，不会猜着并进别的对话
 - 从响应流里读出 Claude Code 自己起的会话标题（`claude-haiku` 命名请求的回复）当行名；手动改名仍然优先
 - 全新安装时每个账号的自动保活默认关，从 0.8.x 迁移来的设置保持开。新对话默认不保活，状态页勾上才会续；从最后一次对话请求起算，每 50 分钟把上次请求 POST 回本机 `/v1/messages` 一次（`max_tokens=1`，`stream=false`）。thinking / effort 原样带着，避免把缓存键改掉
 - 状态页可勾选、取消、改名、忘记某一路，也可点「立刻保活」马上重放这一路；还可改 5 小时额度的停线；顶栏显示 5 小时和 7 天已用
@@ -182,9 +184,9 @@ If upstream TTL is still 5 minutes, a 50-minute ping is too late. Set `promptCac
 - 每个账号可选拦截方式：`block`（默认）此号上已有的对话留在原号、拦到刷新，新会话由 CPA 改走其他号；`migrate` 连已绑定的会话也挪到其他号（缓存会丢）；`off` 不干预。改走其他号需要 CPA 带 `host.routing.set_session_policy`，没有时只剩本地拦截
 - 5 小时用量**真到**停线（默认 95%）后才拦对话，不用 cache miss 去估下一发。`/compact` 仍放行。状态页可关掉这道本地拦截。对话和保活都停、又还没读到刷新时间时，会放行一发探测，避免卡死
 
-取消勾选后仍会跟着新消息更新快照。已勾选的不会因为空闲被踢掉。未勾选的超过 `idle_evict_minutes`（默认 180）会被丢掉；超过上限时优先顶掉未勾选的，再才动最久没说话的。
+取消勾选后仍会跟着新消息更新快照。不管勾没勾选，最后一次请求后保留 `session_retention_hours`（默认 72 小时）再清掉；`idle_evict_minutes`（默认 0，关）可以让未勾选的更早清。超过上限时先顶掉未勾选的单句探测，再是其他未勾选的，最后才动最久没说话的。不带会话 ID 的单句请求（Keep Rolling、开号测试等）放在「探测」筛选里，不计入「全部」。
 
-重启 CPA 会清空内存里的会话名单和 5 小时用量窗口；账号额度会从 CPA 保存的额度快照重新读入。状态页的默认设置和各账号设置写在 `claude-cache-keepalive.settings.json`（v2），重启后仍在；0.8.x 的 v1 文件会迁移一次并另存为 `.v1.bak`。
+会话名单（连同请求快照，gzip 压缩，去掉 `Authorization`、`X-Api-Key`、`Cookie` 和逐跳头）每 30 秒和关闭时写到 `claude-cache-keepalive.sessions/`（目录 0700、文件 0600），启动时读回。里面有对话正文，所以故意不在 `claude-cache-keepalive.*.json` 备份范围内。重启期间缓存大概率已过期的已勾选会话（距上次锚点超过 TTL 减 2 分钟）恢复成「冷」：不自动保活，等下一轮真实对话或手动点保活再接上。压缩后自动关闭、暂停这些状态都会保留。重启 CPA 会清空 5 小时用量窗口；账号额度会从 CPA 保存的额度快照重新读入。状态页的默认设置和各账号设置写在 `claude-cache-keepalive.settings.json`（v2），重启后仍在；0.8.x 的 v1 文件会迁移一次并另存为 `.v1.bak`。
 
 需要插件 schema 5 及以上的 CPA；按账号改道还需要 `host.routing.set_session_policy`。
 
@@ -226,8 +228,9 @@ plugins:
       enabled: true
       interval_minutes: 50
       max_tokens: 1
-      max_sessions: 8
-      idle_evict_minutes: 180
+      max_sessions: 30
+      session_retention_hours: 72
+      idle_evict_minutes: 0
       window_minutes: 300
       stop_percent: 95
       five_hour_budget: 0
@@ -288,8 +291,9 @@ plugins:
 |------|------|------|
 | `interval_minutes` | 50 | 心跳间隔 |
 | `max_tokens` | 1 | 保活输出上限 |
-| `max_sessions` | 8 | 最多记住多少路对话（上限 32） |
-| `idle_evict_minutes` | 180 | 丢掉多久没新请求的未勾选对话；`0` 表示不按空闲淘汰 |
+| `max_sessions` | 30 | 最多记住多少路对话（上限 100） |
+| `session_retention_hours` | 72 | 最后一次请求后保留多久，重启不丢；`0` 表示只按上限淘汰 |
+| `idle_evict_minutes` | 0 | 未勾选的空闲多久就提前清；`0` 表示不按空闲淘汰 |
 | `window_minutes` | 300 | 用量窗口，对应 Claude 约 5 小时滚动限额 |
 | `stop_percent` | 95 | 5 小时用量到达该百分比时停 CPA 对话。状态页可改 |
 | `reserve_percent` | 5 | 停线后面留下的百分比。设了 `stop_percent` 时会被覆盖 |

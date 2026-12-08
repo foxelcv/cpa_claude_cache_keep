@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 (2026-12-09)
+
+- The session list survives CPA restarts. Sessions and their request snapshots are saved in `claude-cache-keepalive.sessions/` (an index plus one gzip body per session, 0700/0600, no client credentials) every 30 seconds and on shutdown; a body is rewritten only when it changes.
+- New `session_retention_hours` (default 72): any session, checked or not, is dropped this long after its last request. `max_sessions` default 8 → 30 (cap 100); `idle_evict_minutes` default 180 → 0.
+- Cold restore: a checked session whose cache likely expired during the restart is not pinged automatically (that would rewrite the whole cache); it resumes after the next real turn, or a manual ping. The status page shows 「重启期间缓存已过期」.
+- Compact-off and paused-after-expensive-ping state are kept across restarts.
+- Fix: one-line requests without a session id (Keep Rolling "hi", account tests) sent to different accounts were merged into one row and shown as 「已迁移自 X · 缓存重建中」 with an account the key never used. The content key now includes the account, the migration chip needs a real session id, and these rows sit under a new 探测 filter. Display only: pings always used the latest account.
+- The migration chip names both accounts and also clears when a real turn reads the cache, not only on a keepalive hit.
+- Sessions owned by an account CPA no longer lists lose their owner and stop pinging.
+
 ## 0.12.3 (2026-12-01)
 
 - Fix: sessions without a Claude Code title showed Claude Code's own wrappers as their name, such as `<local-command-caveat>The command below wa…`, `The following is the user's CLAU…` or `This session is being continued from a pre…`. Claude Code names a session only once, so a session continued after a compact, resumed in a new process, or opened with a slash command never gets a naming reply. The fallback name now skips local command records (`local-command-caveat`, `command-name`/`command-message`/`command-args`, `local-command-stdout`/`stderr`), injected CLAUDE.md blocks and compact continuation text, and looks through up to 60 user turns for the first text you typed. A continued session with nothing typed since shows `续接：` plus the first line under "Primary Request and Intent" in the summary; a session that only ran a slash command shows the command, such as `/model`.

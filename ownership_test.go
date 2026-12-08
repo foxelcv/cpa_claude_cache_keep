@@ -83,7 +83,7 @@ func TestOwnerChangeMarksCacheRebuild(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	body := claudeBody("切号测试", "sys")
-	if _, err := handleInterceptAfter(afterRequest(t, "auth-a", "1", nil, body)); err != nil {
+	if _, err := handleInterceptAfter(afterRequest(t, "auth-a", "1", http.Header{"X-Claude-Code-Session-Id": []string{"sid-move"}}, body)); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -91,7 +91,7 @@ func TestOwnerChangeMarksCacheRebuild(t *testing.T) {
 		item.PingMissStreak = 1
 	}
 	mu.Unlock()
-	if _, err := handleInterceptAfter(afterRequest(t, "auth-b", "2", nil, body)); err != nil {
+	if _, err := handleInterceptAfter(afterRequest(t, "auth-b", "2", http.Header{"X-Claude-Code-Session-Id": []string{"sid-move"}}, body)); err != nil {
 		t.Fatal(err)
 	}
 	got := onlySession(t)
@@ -107,8 +107,8 @@ func TestUnknownOwnerKeepsExistingOwner(t *testing.T) {
 	resetSessionsForTest()
 	t.Cleanup(resetSessionsForTest)
 	body := claudeBody("无元数据", "sys")
-	_, _ = handleInterceptAfter(afterRequest(t, "auth-a", "1", nil, body))
-	_, _ = handleInterceptAfter(afterRequest(t, "", "", nil, body))
+	_, _ = handleInterceptAfter(afterRequest(t, "auth-a", "1", http.Header{"X-Claude-Code-Session-Id": []string{"sid-move"}}, body))
+	_, _ = handleInterceptAfter(afterRequest(t, "", "", http.Header{"X-Claude-Code-Session-Id": []string{"sid-move"}}, body))
 	if got := onlySession(t); got.AuthID != "auth-a" {
 		t.Fatalf("owner lost: %q", got.AuthID)
 	}

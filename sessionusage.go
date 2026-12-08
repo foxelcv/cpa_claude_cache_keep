@@ -294,7 +294,8 @@ func sessionPrefix(sessionID string) string {
 
 // recordSessionUsage adds one successful, non-keepalive usage record to its
 // session. raw is the usage.handle payload.
-func recordSessionUsage(raw []byte, model string, failed, keepalive bool, input, output, read, write int64, at time.Time) {
+// It returns the session key and whether the record was a main turn.
+func recordSessionUsage(raw []byte, model string, failed, keepalive bool, input, output, read, write int64, at time.Time) (string, bool) {
 	sessionID := gjson.GetBytes(raw, "SessionID").String()
 	parentID := gjson.GetBytes(raw, "ParentSessionID").String()
 	requestID := gjson.GetBytes(raw, "RequestID").String()
@@ -314,10 +315,10 @@ func recordSessionUsage(raw []byte, model string, failed, keepalive bool, input,
 	}
 	if keepalive {
 		usageCounts.Keepalive++
-		return
+		return "", false
 	}
 	if failed {
-		return
+		return "", false
 	}
 	root, sub, ok := splitClaudeSessionID(sessionID)
 	if !ok {
@@ -330,7 +331,7 @@ func recordSessionUsage(raw []byte, model string, failed, keepalive bool, input,
 	if !ok {
 		usageCounts.NoSession++
 		usageCounts.LastKind = "no-session"
-		return
+		return "", false
 	}
 	kind := correlatedKind
 	if sub {
@@ -376,6 +377,7 @@ func recordSessionUsage(raw []byte, model string, failed, keepalive bool, input,
 	}
 	usageStore[id] = u
 	usageDirty = true
+	return id, kind == reqKindMain
 }
 
 func sessionUsageFor(id string) (sessionUsage, bool) {
